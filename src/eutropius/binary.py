@@ -47,20 +47,37 @@ def disassemble(program: Path, folder: Path) -> int:
     data = program.read_bytes()
     if data[:4] == b"dex\n" or data[:2] == b"PK":
         return _app(data, program, folder)
+    if data[:4] == b"\0asm":
+        return _module(data, program, folder)
     try:
         read = Program(read_image(data))
     except ImageError as error:
         raise BinaryError(f"{program}: {error}") from error
+    functions = [["", f"# {f.start:x}", *read.write(f)] for f in read.written]
+    return _listing(folder, functions, read.write_data(), read.write_imports())
+
+
+def _listing(
+    folder: Path, functions: list[list[str]], data: Iterable[str], imports: Iterable[str]
+) -> int:
     folder.mkdir(parents=True, exist_ok=True)
-    functions = read.written
     for first in range(0, len(functions), FUNCTIONS_PER_FILE):
-        lines: list[str] = []
-        for function in functions[first : first + FUNCTIONS_PER_FILE]:
-            lines += ["", f"# {function.start:x}", *read.write(function)]
+        lines = [line for one in functions[first : first + FUNCTIONS_PER_FILE] for line in one]
         _write(folder / f"functions_{first // FUNCTIONS_PER_FILE:04}.s", lines)
-    _write(folder / "data.s", read.write_data())
-    _write(folder / "imports.s", read.write_imports())
+    _write(folder / "data.s", data)
+    _write(folder / "imports.s", imports)
     return len(list(folder.glob("*.s")))
+
+
+def _module(data: bytes, program: Path, folder: Path) -> int:
+    from .wasm import Listing, Module, WasmError
+
+    try:
+        listing = Listing(Module.read(data))
+        functions = list(listing.functions())
+    except WasmError as error:
+        raise BinaryError(f"{program}: {error}") from error
+    return _listing(folder, functions, listing.data(), listing.imports())
 
 
 def _app(data: bytes, program: Path, folder: Path) -> int:

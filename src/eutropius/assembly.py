@@ -27,6 +27,8 @@ _WORD = re.compile(
 _QUOTED = re.compile(r'"((?:[^"\\]|\\.){3,})"')
 _GOES_TO = re.compile(r"[A-Za-z_.$?][\w.$?]*(?:@\w+)?")
 """The whole operand of `call name` and `jmp name@PLT`: control goes there."""
+_WEB = re.compile(r"(?:[if](?:32|64)|v128|local|global|memory|table|ref|data|elem|atomic)\.\w+$")
+"""Instructions of WebAssembly with a dot. Others can be the name of a macro."""
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/', re.DOTALL)
 _GNU_LINE_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//.*|(?:(?<=\s)|^)[#@](?=\s|[#@]|$).*')
 _INTEL_LINE_COMMENT = re.compile(r"""("[^"]*"|'[^']*')|;.*""")
@@ -321,6 +323,9 @@ class AssemblyExtractor:
             self.labels[-1].kind = SymbolKind.VARIABLE
         scope = self.scope()
         if is_data or not first.startswith((".", "%", "#")):
+            if _WEB.match(first):
+                self.mention(operands, scope, statement.line)
+                return
             if called := re.match(r"[A-Za-z_]\w*", first):
                 operands = f"{first[called.end():]} {operands}"
                 if not is_data:

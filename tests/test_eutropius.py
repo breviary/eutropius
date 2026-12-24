@@ -997,3 +997,35 @@ def test_java(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert "in the tests of 1 files" in users("Main.looped")
         assert "maybe" not in "".join(map(users, ("Shape.area", "Square.area", "Box.with", "Size.width")))
     store.close()
+
+
+# A module without names, built by clang from this:
+#   void print(const char *text);
+#   static int twice(int x) { print("twice called"); return x * 2; }
+#   static int square(int x) { return x * x; }
+#   static int (*const table[])(int) = {twice, square};
+#   int total(int which) { return table[which & 1](3) + 1; }
+#   int make(void) { return twice(4); }
+MODULE = (
+    "c-kF~!485j5JYFYttgE~V?1~;!JEI)t6u@Z9#9I1jm8sA^x$V(*u&dQW_L0u9*zLeigOxhh(Hb+#FE%HPu2BR<3X$>1R"
+    "xc4#H^Sgl0DCyb#4C^P`>p=4U(?7S%}4)U`Pv==~*6OIE(Ubgg=Q8z5$yM2NMikbqXWbpHb;8%x}C{Pv-dMbrN@mTI)k"
+    "h4MFPNSU9$Ue^sT;%A&6A1%J2TCxZ"
+)
+
+
+def test_webassembly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = tmp_path / "module.wasm"
+    program.write_bytes(zlib.decompress(base64.b85decode(MODULE)))
+    assert disassemble(program, tmp_path / "out") == 3
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    store = Store(tmp_path / "out")
+    store.sync()
+    with store.snapshot() as snapshot:
+        ask = Relations(snapshot).answer
+        hidden = re.search(r"FUN_\d+", ask("make", Direction.USES))
+        assert hidden, "the function without a name is found"
+        assert "print L" in ask(hidden[0], Direction.USES)
+        assert hidden[0] in ask("twice called", Direction.USERS)
+        assert "ANY_i32_to_i32 L" in ask("total", Direction.USES), "a call through a pointer"
+        assert hidden[0] in ask("ANY_i32_to_i32", Direction.USES), "what the pointer can stand for"
+    store.close()
