@@ -19,7 +19,7 @@ from eutropius.explore import Explorer
 from eutropius.prepare import words
 from eutropius.relations import Direction, Relations
 from eutropius.rust import extract_rust
-from eutropius.store import Store
+from eutropius.store import FolderError, Store
 
 PROJECT = {
     "app/db.py": """
@@ -243,6 +243,54 @@ def test_mcp_round_trip(project: Path, tmp_path: Path) -> None:
     names, answer = anyio.run(call)
     assert names == ["relations", "explore"]
     assert answer.count("Service.load L10") == 2
+
+
+def test_home_folder_is_refused(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(project / "app"))
+    for root in (project / "app", project):
+        store = Store(root)
+        with pytest.raises(FolderError, match="home folder"):
+            store.sync()
+        store.close()
+    store = Store(project / "web")
+    assert store.sync().files == 3
+    store.close()
+    git(project, "init", "-q")
+    store = Store(project)
+    assert store.sync().files == 7
+    store.close()
+
+
+def test_large_folder_needs_git(
+    store: Store, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("eutropius.store.PLAIN_FOLDER_LIMIT", 6)
+    with pytest.raises(FolderError, match="7 source files"):
+        store.sync()
+    git(project, "init", "-q")
+    assert store.sync().files == 7
+
+
+def test_agent_learns_why_a_folder_is_refused(project: Path) -> None:
+    async def call() -> tuple[bool | None, str]:
+        server = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "eutropius", "--root", str(project), "mcp"],
+            env={
+                "EUTROPIUS_HOME": str(project.parent / "cache"),
+                "HOME": str(project),
+                "USERPROFILE": str(project),
+            },
+        )
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            result = await session.call_tool("relations", {"target": "Database.fetch"})
+            return result.is_error, result.content[0].text
+
+    failed, answer = anyio.run(call)
+    assert failed
+    assert "home folder" in answer
 
 
 def git(project: Path, *arguments: str) -> None:

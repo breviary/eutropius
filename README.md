@@ -198,6 +198,7 @@ MASM syntax), on Windows, macOS and Linux, with Python 3.11 or newer and git.
   strings are not found in 32-bit `.so` files.
 - Assembly labels are joined with the `extern` functions of Rust that call them. A jump to an address
   in a register has no name, and none is made up.
+- A folder without git works too, up to 20,000 source files. Your home folder is refused.
 - Reflection, dependency injection and other dynamic calls are invisible.
 - `eutro mcp --explore` adds a search tool that returns source. It is off by default: in 30 Django
   fixes it cost 40% more tokens and solved 18 instead of 17.

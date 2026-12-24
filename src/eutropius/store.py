@@ -114,6 +114,9 @@ LISTING = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
 LOCK_PATIENCE_SECONDS = 60
 """Long enough for another session to write a first index of a large project."""
 
+PLAIN_FOLDER_LIMIT = 20_000
+"""Source files in a folder without git. More is rarely one project: a home folder has 60,000."""
+
 MINIMUM_SQLITE = (3, 43, 0)
 """First release with `contentless_delete`."""
 
@@ -123,6 +126,11 @@ BM25_K1, BM25_B = 1.2, 0.75
 RACY_WINDOW_NS = 2_000_000_000
 """FAT stores mtimes in 2 s steps, the coarsest in use. A file indexed this soon after its
 mtime may have changed again without the mtime moving, so it is hashed instead of trusted."""
+
+
+class FolderError(Exception):
+    """The folder is not a project that can be indexed."""
+
 
 def code_version() -> str:
     """Fingerprint of this package: changed extraction code invalidates old indexes."""
@@ -397,7 +405,13 @@ class Store:
     def _read_files(self, listing: subprocess.Popen[bytes]) -> list[str]:
         """Git decides what belongs to the project, also in folders that are not repositories."""
         output = listing.communicate()[0]
-        if listing.returncode != 0:
+        plain = listing.returncode != 0
+        if plain:
+            if Path.home().resolve().is_relative_to(self.root):
+                raise FolderError(
+                    f"{self.root} is or contains your home folder, not a project. "
+                    "Start in a project folder, or name one with --root."
+                )
             output = subprocess.run(
                 [
                     "git", f"--git-dir={self._empty_repository()}", f"--work-tree={self.root}",
@@ -407,7 +421,13 @@ class Store:
                 cwd=self.root,
                 check=True,
             ).stdout
-        return list(dict.fromkeys(p for p in output.decode("utf-8", "replace").split("\0") if p))
+        paths = list(dict.fromkeys(p for p in output.decode("utf-8", "replace").split("\0") if p))
+        if plain and (count := sum(1 for p in paths if language_of(p))) > PLAIN_FOLDER_LIMIT:
+            raise FolderError(
+                f"{self.root} has {count:,} source files and is not a git repository. "
+                "Name the project folder with --root, or run `git init` if this is one project."
+            )
+        return paths
 
     def _empty_repository(self) -> Path:
         """Lets git apply ignore rules in a plain folder. Renamed into place when complete,

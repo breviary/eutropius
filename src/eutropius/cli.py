@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .explore import Explorer
 from .relations import Direction, Relations
-from .store import Store
+from .store import FolderError, Store
 
 
 def main() -> None:
@@ -64,7 +64,11 @@ def main() -> None:
     if isinstance(sys.stdout, TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")
     store = Store(options.root)
-    report = store.sync()
+    try:
+        report = store.sync()
+    except FolderError as error:
+        store.close()
+        sys.exit(str(error))
     with store.snapshot() as snapshot:
         if options.command == "index":
             counts = ", ".join(f"{count} {name}" for name, count in snapshot.counts().items())

@@ -6,12 +6,13 @@ from pathlib import Path
 from threading import Lock
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 from .check import Affected, Runner, changes
 from .explore import Explorer
 from .relations import Direction, Relations
-from .store import Store
+from .store import FolderError, Store
 
 INSTRUCTIONS = (
     "Call `relations` for who uses, calls, overrides or subclasses something, or what a change "
@@ -53,6 +54,13 @@ the user asked for: then say so instead of changing correct code."""
 def serve(root: Path, *, explore: bool, test_command: list[str], timeout: float) -> None:
     store = Store(root)
     lock = Lock()
+
+    def sync() -> None:
+        try:
+            store.sync()
+        except FolderError as error:
+            raise ToolError(str(error)) from error  # other errors reach the agent without text
+
     server = MCPServer("eutropius", instructions=INSTRUCTIONS, log_level="WARNING")
 
     @server.tool(
@@ -67,7 +75,7 @@ def serve(root: Path, *, explore: bool, test_command: list[str], timeout: float)
         tests: bool = False,
     ) -> str:
         with lock:
-            store.sync()
+            sync()
             with store.snapshot() as snapshot:
                 return Relations(snapshot).answer(target, direction, steps, tests)
 
@@ -80,7 +88,7 @@ def serve(root: Path, *, explore: bool, test_command: list[str], timeout: float)
         )
         def explore_code(query: str, budget_chars: int | None = None) -> str:
             with lock:
-                store.sync()
+                sync()
                 with store.snapshot() as snapshot:
                     return Explorer(snapshot).explore(query, budget_chars)
 
@@ -97,7 +105,7 @@ def serve(root: Path, *, explore: bool, test_command: list[str], timeout: float)
             if not edits:
                 return "no uncommitted edits"
             with lock:
-                store.sync()
+                sync()
                 with store.snapshot() as snapshot:
                     tests = Affected(snapshot).select(edits)
             return runner.run(tests) if tests else "no related tests found"
