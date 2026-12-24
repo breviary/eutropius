@@ -107,6 +107,14 @@ The 92% comes from a single question, which Claude Code alone read differently.
 | [click](https://github.com/pallets/click), [httpx](https://github.com/encode/httpx) | jedi, 1,000 sampled calls | 462 of 465 stated facts agree |
 | [hono](https://github.com/honojs/hono) | TypeScript compiler, 14,857 uses | 97% listed: 68% as fact, 29% as `maybe` |
 | [zustand](https://github.com/pmndrs/zustand) | TypeScript compiler, 1,328 uses | 100% listed: 80% as fact, 20% as `maybe` |
+| [bat](https://github.com/sharkdp/bat) | rust-analyzer, 4,391 uses | 100% listed, 99.7% as fact |
+| [ripgrep](https://github.com/BurntSushi/ripgrep), [just](https://github.com/casey/just), [axum](https://github.com/tokio-rs/axum) | rust-analyzer, 51,771 uses | 99.8% listed: 98.7% as fact, 1.1% as `maybe` |
+| [ring](https://github.com/briansmith/ring), GNU assembly | disassembly of 70 files, 1,416 uses it names | 100% listed as fact |
+| ring, NASM | its 17 shipped objects, 126 functions | 100% of functions and of the 68 calls between them |
+
+Of the facts it stated about Rust, 0.1% were wrong. bat was not used while building this: the first
+run listed 99.6% as fact. The others guided the design. For assembly, a comparison leaves out what
+only exists after macros are expanded.
 
 **What it does not do.** It does not make ordinary bug fixes cheaper or better: 12 of 20 solved with
 and without it, for 7% more tokens. `check` made no measurable difference either, 11 of 20 against
@@ -123,10 +131,13 @@ and without it, for 7% more tokens. `check` made no measurable difference either
 
 ## Good to know
 
-Early release. Python, JavaScript and TypeScript, on Windows, macOS and Linux, with Python 3.11 or
-newer and git.
+Early release. Python, JavaScript, TypeScript, Rust and assembly (GNU, NASM and MASM syntax), on
+Windows, macOS and Linux, with Python 3.11 or newer and git.
 
 - Return types are followed when they are declared, or when every `return` makes its type plain.
+- Rust needs no build: macros are read as written, so what a macro generates is not seen.
+- Assembly labels are joined with the `extern` functions of Rust that call them. A jump to an address
+  in a register has no name, and none is made up.
 - Reflection, dependency injection and other dynamic calls are invisible.
 - `eutro mcp --explore` adds a search tool that returns source. It is off by default: in 30 Django
   fixes it cost 40% more tokens and solved 18 instead of 17.
@@ -138,6 +149,7 @@ uv run pytest
 uv run python bench/edges.py PROJECT
 uv run python bench/runtime.py record PROJECT TRACE COMMAND...
 uv run python bench/runtime.py compare PROJECT TRACE
+uv run python bench/rust_analyzer.py PROJECT INDEX
 uv run python bench/localize.py CLONE
 ```
 

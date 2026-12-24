@@ -14,6 +14,7 @@ from eutropius.check import Affected, Change, Runner, changes
 from eutropius.explore import Explorer
 from eutropius.prepare import words
 from eutropius.relations import Direction, Relations
+from eutropius.rust import extract_rust
 from eutropius.store import Store
 
 PROJECT = {
@@ -343,7 +344,7 @@ def test_relations_follow_steps_overrides_and_properties(store: Store, project: 
         assert "other L" not in users("Shape.draw")  # an attribute is not a call
         assert "other uses of the name `draw`, checked, that mean another one: 1" in users("Shape.draw")
         assert "step 2: paint used by:\n  app/shapes.py: Cube.draw L10, show L14" in users("empty", 2)
-        assert users("show").endswith("  and in 1 test files")
+        assert users("show").endswith("  and in the tests of 1 files")
         assert "test_shapes.py: test_show L3" in users("show", tests=True)
         assert "web/shape.ts: Shape.grow L3" in users("size")
         assert "2 symbols match" in users("draw")
@@ -404,3 +405,182 @@ def test_what_nobody_knows_is_maybe_and_not_dismissed(store: Store, project: Pat
         for line in (7, 18, 20, 21, 23):
             assert f"L{line}: " in maybe
         assert "Mixin.go L6: super().go()" in relations.answer("Base.go", Direction.USERS)
+
+
+RUST = {
+    "Cargo.toml": '[workspace]\nmembers = ["shapes", "paint"]\n',
+    "shapes/Cargo.toml": '[package]\nname = "my-shapes"\n',
+    "shapes/src/lib.rs": """
+mod circle;
+#[cfg(test)]
+mod checks;
+pub mod prelude { pub use super::circle::*; }
+pub use circle::Circle as Round;
+
+pub trait Area {
+    fn area(&self) -> f64;
+    fn double(&self) -> f64 { self.area() * 2.0 }
+}
+
+#[macro_export]
+macro_rules! total { ($($x:expr),*) => { 0.0 $(+ $x.area())* } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn has_area() { assert!(matches!(Round::new(1.0).area(), x if x > 0.0)); }
+}
+""",
+    "shapes/src/checks.rs": "use crate::Round;\nfn check() { Round::new(2.0); }\n",
+    "shapes/src/circle.rs": """
+use std::ops::Deref;
+use crate::Area;
+
+pub struct Point { pub x: f64 }
+impl Point { pub fn shift(&self) {} }
+
+pub struct Circle { center: Point, radius: f64 }
+impl Circle {
+    pub fn new(radius: f64) -> Self { Self { center: Point { x: 0.0 }, radius } }
+    pub fn grow(self) -> Option<Self> { Some(self) }
+}
+impl Area for Circle { fn area(&self) -> f64 { self.radius } }
+impl Deref for Circle { type Target = Point; fn deref(&self) -> &Point { &self.center } }
+""",
+    "paint/Cargo.toml": '[package]\nname = "paint"\n',
+    "paint/src/main.rs": """
+use my_shapes::{prelude::Circle, total, Area, Round};
+use other::Point;
+
+fn largest(all: &[Circle]) -> Option<&Circle> { all.iter().max_by(|a, b| a.area().total_cmp(&b.area())) }
+
+fn main() {
+    let circle = Circle::new(1.0).grow().unwrap();
+    circle.shift();
+    let all = vec![circle, Round::new(2.0)];
+    if let Some(best) = largest(&all) { println!("{}", best.double()); }
+    for one in &all { total!(one.area()); }
+    Point::new();
+}
+
+fn any<T: Area>(thing: T, stranger: Point) { thing.double(); stranger.shift(); }
+""",
+    "paint/tests/whole.rs": "use my_shapes::Round;\n#[test]\nfn whole() { Round::new(3.0); }\n",
+}
+
+
+def test_rust_types_traits_macros_and_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    root = tmp_path / "project"
+    for path, source in RUST.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(source, encoding="utf-8")
+    store = Store(root)
+    store.sync()
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+
+        def users(target: str, tests: bool = False) -> str:
+            return relations.answer(target, Direction.USERS, tests=tests)
+
+        assert "main L8,10" in users("Circle.new")
+        assert users("Circle.new").endswith("  and in the tests of 3 files")
+        assert "tests.has_area L20" in users("Circle.new", tests=True)
+        assert "main L8" in users("Circle.grow")
+        shift = users("Point.shift")  # through `Deref`, and not that of another crate's `Point`
+        assert "main L9" in shift and "any" not in shift.partition("maybe")[0]
+        assert "largest L5" in users("Circle.area") and "main L12" in users("Circle.area")
+        assert "may be called through:\n  shapes/src/lib.rs: Area.area L9" in users("Circle.area")
+        assert "implemented for:\n  shapes/src/circle.rs: Circle L13" in users("Area")
+        assert "main L11, any L16" in users("my_shapes::Area::double")
+        assert "main L12" in users("total")
+        assert "Point L5" in relations.answer("Circle", Direction.USES)
+    store.close()
+
+
+def test_rust_macros_do_not_hide_the_code_around_them() -> None:
+    facts = extract_rust(b"""
+fn before() {}
+fn odd() { weird!(a b c => { ] never } ); json!({ "key": helper(), "list": [other()] }); }
+html! { <p>{ text() }</p> }
+fn after() { if matches!(kind, Kind::Round { .. } | Kind::Flat(_) if ready()) { end() } }
+""")
+    assert {"before", "odd", "after"} <= {symbol.name for symbol in facts.symbols}
+    lines = {ref.name: ref.line for ref in facts.refs}
+    assert (lines["helper"], lines["other"], lines["ready"], lines["end"]) == (3, 3, 5, 5)
+
+
+ASSEMBLY = {
+    "Cargo.toml": '[package]\nname = "fast"\n',
+    "src/lib.rs": """
+unsafe extern "C" { fn fast_sum(data: *const u8) -> u64; }
+pub fn sum(data: &[u8]) -> u64 { unsafe { fast_sum(data.as_ptr()) } }
+""",
+    "src/names.h.s": "#define GLOBL(name) .globl name\n.macro save reg\n push \\reg\n.endm\n",
+    "src/sum_x64.s": """
+#include "names.h.s"
+#define GLOBL(name) .globl name
+.text
+GLOBL(fast_sum)
+.type fast_sum,@function
+fast_sum:  /* call nothing: */
+    save %rbx
+    leaq .Ltable(%rip), %rax # not a use of helper
+.Lloop:
+    call helper; jnz .Lloop
+    test %rax, %rax
+    ret
+.size fast_sum,.-fast_sum
+helper:
+    call *%rax
+    ret
+.section .rodata
+.Ltable: .quad fast_sum
+""",
+    "src/sum_arm.s": ".global fast_sum\nfast_sum:\n    bl helper\n    ret\n",
+    "win/sum.asm": """
+%define SIZE 8
+%macro twice 1
+    call %1
+%endmacro
+global fast_max
+section .text
+fast_max: ; call other
+    mov dword [rax], SIZE
+.loop:
+    twice other
+    jmp .loop
+other:
+    mov eax, [limit]
+.loop:
+    jmp .loop
+limit dd 7
+""",
+}
+
+
+def test_assembly_labels_macros_and_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    root = tmp_path / "project"
+    for path, source in ASSEMBLY.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(source, encoding="utf-8")
+    store = Store(root)
+    store.sync()
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+
+        def ask(target: str, direction: Direction = Direction.USERS) -> str:
+            return relations.answer(target, direction)
+
+        assert "{lib.rs: sum L3 | sum_x64.s: .Ltable L19}" in ask("src/sum_x64.s::fast_sum")
+        assert "src/sum_x64.s: fast_sum L11" in ask("helper")
+        assert "sum_arm" not in ask("helper")  # its `helper` is in no file
+        assert "src/sum_x64.s: fast_sum L8" in ask("save")
+        uses = ask("src/lib.rs::fast_sum", Direction.USES)
+        assert "sum_x64.s: fast_sum L7" in uses and "sum_arm.s: fast_sum L2" in uses
+        assert "win/sum.asm: fast_max L11" in ask("other") and "fast_max L9" in ask("SIZE")
+        assert "win/sum.asm: other L14" in ask("limit")
+        assert "maybe" not in ask("limit") + ask("other") + ask("helper")
+    store.close()

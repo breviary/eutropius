@@ -19,7 +19,8 @@ INSTRUCTIONS = (
 )
 
 RELATIONS_DESCRIPTION = """\
-Relations of one function, method or class (Python, JavaScript, TypeScript), current with edits.
+Relations of one function, method, class or trait (Python, JavaScript, TypeScript, Rust)
+or assembly label, current with edits.
 
 target: `path::Class.method`, `Class.method` or `name`.
 direction: `users` (who calls or reads it, who overrides or subclasses it) or `uses`.

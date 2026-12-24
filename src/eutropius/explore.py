@@ -227,7 +227,7 @@ class Explorer:
         selection = self.select(query)
         if not selection.bodies and not selection.files:
             return (
-                "No symbol matches. Only Python, JavaScript and TypeScript are indexed. "
+                "No symbol matches. Only Python, JavaScript, TypeScript, Rust and assembly are indexed. "
                 "Retry with identifiers the code is likely to contain, or use text search."
             )
         page = Page(min(budget_chars or self._cost_of_reading(selection), CLIENT_LIMIT_CHARS))

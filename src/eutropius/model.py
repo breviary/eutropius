@@ -11,6 +11,10 @@ class Language(StrEnum):
     JAVASCRIPT = "javascript"
     TYPESCRIPT = "typescript"
     TSX = "tsx"
+    RUST = "rust"
+    ASSEMBLY = "assembly"
+    INTEL_ASSEMBLY = "intel assembly"
+    """The syntax of NASM and MASM."""
 
 
 class SymbolKind(StrEnum):
@@ -19,11 +23,15 @@ class SymbolKind(StrEnum):
     CLASS = "class"
     TYPE = "type"
     VARIABLE = "variable"
+    MODULE = "module"
+    """A module written inside a file. Rust only."""
+    IMPL = "impl"
+    """A block that adds methods to a type which may be in another file. Rust only."""
 
     @property
     def is_container(self) -> bool:
         """Containers hold members and are shown as an outline, not as a body."""
-        return self is SymbolKind.CLASS
+        return self in {SymbolKind.CLASS, SymbolKind.MODULE, SymbolKind.IMPL}
 
     @property
     def has_members(self) -> bool:
@@ -33,7 +41,11 @@ class SymbolKind(StrEnum):
 class RefKind(StrEnum):
     CALL = "call"
     INHERIT = "inherit"
+    IMPLEMENT = "implement"
+    """From an `impl` block to the type it is for. Not a use."""
     REFERENCE = "reference"
+    VALUE = "value"
+    """A name where only a value can stand, for languages where types can share its name."""
     ATTRIBUTE = "attribute"
     """Read without a call. That uses a method only if it is a property."""
 
@@ -100,11 +112,21 @@ class BindingFact:
 
 @dataclass(frozen=True, slots=True)
 class Package:
-    """A `package.json`: the name its folder is imported by, and what it installs."""
+    """A `package.json` or `Cargo.toml`: the name its folder is imported by, and what it installs."""
 
-    folder: str
+    manifest: str
     name: str
     dependencies: frozenset[str]
+    main: str = ""
+    """Of a crate: the root file of its library, relative to the folder."""
+
+    @property
+    def folder(self) -> str:
+        return self.manifest.rpartition("/")[0]
+
+    @property
+    def is_crate(self) -> bool:
+        return self.manifest.endswith(".toml")
 
 
 @dataclass(slots=True)
@@ -135,11 +157,23 @@ class Symbol:
     start_byte: int
     end_byte: int
     signature: str
+    visible_from: int | None = None
+    """First line of the block that contains it. None: the whole parent."""
 
     @property
     def address(self) -> str:
         """The identifier agents pass back in follow-up queries."""
         return f"{self.file.path}::{self.qualname}"
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    targets: tuple[Symbol, ...]
+    is_certain: bool
+
+
+EXTERN = "extern { "
+"""Starts the signature of a Rust function that is declared here and defined elsewhere."""
 
 
 @dataclass(frozen=True, slots=True)

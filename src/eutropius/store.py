@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -51,7 +52,7 @@ CREATE TABLE symbols (
     visible_from INTEGER, visible_to INTEGER
 );
 CREATE TABLE packages (
-    path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, name TEXT, dependencies TEXT
+    path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, name TEXT, dependencies TEXT, main TEXT
 );
 CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX symbols_place ON symbols(file_id, name, parent_id);
@@ -102,11 +103,12 @@ TABLES = re.findall(r"CREATE (?:VIRTUAL )?TABLE (\w+)", SCHEMA)[::-1]
 
 SYMBOL_COLUMNS = """
     s.id, s.parent_id, s.kind, s.name, s.qualname, s.start_line, s.end_line,
-    s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language
+    s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language,
+    s.visible_from
 """
 
 FILE_TABLES = ("file_paths", "file_texts")
-MANIFESTS = frozenset({"package.json", "deno.json"})
+MANIFESTS = frozenset({"package.json", "deno.json", "Cargo.toml"})
 LISTING = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
 
 LOCK_PATIENCE_SECONDS = 60
@@ -164,6 +166,17 @@ class KnownFile:
             (self.size, self.mtime_ns) == (stat.st_size, stat.st_mtime_ns)
             and self.indexed_ns - self.mtime_ns > RACY_WINDOW_NS
         )
+
+
+def _read_crate(path: Path) -> tuple[str, str, str]:
+    """Name, dependencies and library file of a `Cargo.toml`."""
+    try:
+        content = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "", "", ""
+    package, library = content.get("package", {}), content.get("lib", {})
+    name = library.get("name") or package.get("name") or ""
+    return name, " ".join(content.get("dependencies", {})), library.get("path") or "src/lib.rs"
 
 
 class Store:
@@ -261,6 +274,10 @@ class Store:
             return
         packages: list[tuple[object, ...]] = []
         for path, stat in found.items():
+            if path.endswith(".toml"):
+                row = (path, stat.st_size, stat.st_mtime_ns, *_read_crate(self.root / path))
+                packages.append(row)
+                continue
             try:
                 content = json.loads((self.root / path).read_bytes())
             except (OSError, ValueError):
@@ -277,11 +294,11 @@ class Store:
             if isinstance(mapped, dict):
                 installed += [n for n, to in mapped.items() if isinstance(to, str) and ":" in to]
             name = str(content.get("name") or "")
-            packages.append((path, stat.st_size, stat.st_mtime_ns, name, " ".join(installed)))
+            packages.append((path, stat.st_size, stat.st_mtime_ns, name, " ".join(installed), ""))
         self.db.execute("BEGIN IMMEDIATE")
         try:
             self.db.execute("DELETE FROM packages")
-            self.db.executemany("INSERT INTO packages VALUES (?,?,?,?,?)", packages)
+            self.db.executemany("INSERT INTO packages VALUES (?,?,?,?,?,?)", packages)
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
@@ -514,7 +531,7 @@ class Snapshot:
             Symbol(
                 id=r[0], parent_id=r[1], kind=SymbolKind(r[2]), name=r[3], qualname=r[4],
                 start_line=r[5], end_line=r[6], start_byte=r[7], end_byte=r[8], signature=r[9],
-                file=File(r[10], r[11], Language(r[12])),
+                file=File(r[10], r[11], Language(r[12])), visible_from=r[13],
             )
             for r in rows
         ]
@@ -559,10 +576,10 @@ class Snapshot:
 
     @cached_property
     def packages(self) -> list[Package]:
-        rows = self.db.execute("SELECT path, name, dependencies FROM packages ORDER BY path")
+        rows = self.db.execute("SELECT path, name, dependencies, main FROM packages ORDER BY path")
         return [
-            Package(path.rpartition("/")[0], name, frozenset(dependencies.split()))
-            for path, name, dependencies in rows
+            Package(path, name, frozenset(dependencies.split()), main)
+            for path, name, dependencies, main in rows
         ]
 
     def top_level(self, file: File) -> list[Symbol]:
@@ -618,7 +635,15 @@ class Snapshot:
 
     def aliases_of(self, name: str) -> set[str]:
         rows = self.db.execute("SELECT DISTINCT alias FROM imports WHERE name = ?", (name,))
-        return {row[0] for row in rows}
+        return {row[0].rpartition("::")[2] for row in rows}
+
+    def imports_from(self, module: str) -> list[tuple[File, ImportFact]]:
+        rows = self.db.execute(
+            "SELECT f.path, i.alias, i.module, i.name FROM imports i"
+            " JOIN files f ON f.id = i.file_id WHERE i.module = ? ORDER BY f.path, i.alias",
+            (module,),
+        )
+        return [(self.files[path], ImportFact(*fact)) for path, *fact in rows]
 
     def bindings(self, file: File, variable: str) -> list[BindingFact]:
         rows = self.db.execute(
@@ -698,13 +723,32 @@ class Snapshot:
         return self._sizes[table]
 
     def files_with_tests(self) -> set[int]:
-        """Files that define a `test...` function or method, or call `test(...)` or `it(...)`."""
+        """Files that define a `test...` function or method, or call `test(...)` or `it(...)`.
+
+        Not those of Rust, which marks tests one by one, often next to the code: `test_symbols`.
+        In assembly, `test` is an instruction.
+        """
         rows = self.db.execute(
             "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
-            " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?",
-            (SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL),
+            " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?"
+            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?)",
+            (
+                SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL,
+                Language.RUST, Language.ASSEMBLY, Language.INTEL_ASSEMBLY,
+            ),
         )
         return {file_id for (file_id,) in rows}
+
+    def test_symbols(self) -> set[int]:
+        """Rust symbols behind `#[test]` or `#[cfg(test)]`, with everything inside them."""
+        rows = self.db.execute(
+            "WITH RECURSIVE inner(id) AS (SELECT s.id FROM symbols s JOIN files f"
+            " ON f.id = s.file_id WHERE f.language = ? AND substr(s.signature, 1, instr(s.signature, ']')) GLOB '#[[]*test*'"
+            " UNION SELECT s.id FROM symbols s JOIN inner ON s.parent_id = inner.id)"
+            " SELECT id FROM inner",
+            (Language.RUST,),
+        )
+        return {symbol_id for (symbol_id,) in rows}
 
     def files_without_symbols(self) -> list[File]:
         rows = self.db.execute(

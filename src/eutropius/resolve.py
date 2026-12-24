@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import PurePosixPath
 
+from .assembly_names import ASSEMBLY, AssemblyNames
 from .extract import SUFFIXES, PythonExtractor, ScriptExtractor
 from .model import (
     DEFAULT_EXPORT,
@@ -28,6 +29,7 @@ from .model import (
     Symbol,
     SymbolKind,
 )
+from .rust_types import RustTypes
 from .store import Snapshot
 
 
@@ -85,6 +87,8 @@ class Resolver:
         self._lineages: dict[int, list[Symbol]] = {}
         self._users: dict[str, dict[int, list[tuple[Ref, Resolution]]]] = {}
         self.module = cache(self.module)
+        self.rust = RustTypes(snapshot)
+        self.assembly = AssemblyNames(snapshot)
         self._by_stem: dict[str, list[File]] = {}
         for file in snapshot.files.values():
             stem = next(reversed(_module_parts(file)), "")
@@ -94,10 +98,14 @@ class Resolver:
 
     def callers(self, symbol: Symbol) -> list[Link]:
         """Uses of `symbol` anywhere in the project, itself excluded."""
-        links: list[Link] = []
+        links = [
+            link
+            for declared in self.assembly.declarations(symbol)
+            for link in self.callers(declared)
+        ]
         for name in sorted(self.names(symbol)):
             for ref, resolution in self._users_by_target(name).get(symbol.id, ()):
-                if ref.symbol_id == symbol.id:
+                if ref.symbol_id == symbol.id or ref.kind is RefKind.IMPLEMENT:
                     continue
                 user = self.symbol(ref.symbol_id) if ref.symbol_id is not None else None
                 links.append(
@@ -122,11 +130,16 @@ class Resolver:
 
     def callees(self, symbol: Symbol) -> list[Link]:
         """Project symbols that `symbol` uses."""
-        links: dict[int, Link] = {}
+        definitions = self.assembly.definitions(symbol)
+        links = {
+            s.id: Link(s, s.file, s.start_line, Confidence.RESOLVED, len(definitions))
+            for s in definitions
+        }
         for ref in self.snapshot.refs_within(symbol):
             resolution = self.resolve(ref)
             for target in resolution.targets:
-                if target.id != symbol.id and target.id not in links:
+                is_own_label = target.parent_id == symbol.id and target.file.language in ASSEMBLY
+                if target.id != symbol.id and target.id not in links and not is_own_label:
                     links[target.id] = Link(
                         target, target.file, target.start_line,
                         resolution.confidence, len(resolution.targets),
@@ -156,6 +169,13 @@ class Resolver:
         return self._resolved[key]
 
     def _resolve(self, ref: Ref) -> Resolution:
+        if ref.file.language is Language.RUST or ref.file.language in ASSEMBLY:
+            names = self.rust if ref.file.language is Language.RUST else self.assembly
+            answer = names.resolve(ref)
+            if not answer.targets and ref.file.language is Language.RUST:
+                answer = self.assembly.passed_on(ref)
+            sure = Confidence.RESOLVED if answer.is_certain else Confidence.GUESS
+            return Resolution(answer.targets, sure)
         if ref.receiver is None:
             return self._certain(self._name(ref.file, ref.symbol_id, ref.name, ref.line))
         if ref.receiver == "super":
@@ -185,7 +205,7 @@ class Resolver:
         methods = tuple(
             s
             for s in self.snapshot.symbols_named(ref.name)
-            if s.kind is SymbolKind.METHOD
+            if s.kind is SymbolKind.METHOD and same_family(s.file, ref.file)
             and (ref.kind is not RefKind.ATTRIBUTE or _is_property(s))
         )
         return Resolution(methods, Confidence.GUESS)
@@ -494,7 +514,7 @@ class Resolver:
         segments = written.split("/")
         size = 2 if written.startswith("@") and segments[0] != "@" else 1
         name, inner = "/".join(segments[:size]), segments[size:]
-        packages = self.snapshot.packages
+        packages = [p for p in self.snapshot.packages if not p.is_crate]
         if own := [package for package in packages if package.name == name]:
             return self._package_file(own[0].folder, inner)
         if ":" in name or any(name in package.dependencies for package in packages):
@@ -517,10 +537,10 @@ class Resolver:
     @cached_property
     def _package_files(self) -> dict[str, list[tuple[File, tuple[str, ...]]]]:
         """Script files by package. Packages nest: a file belongs to the innermost one."""
-        folders = {package.folder for package in self.snapshot.packages}
+        folders = {package.folder for package in self.snapshot.packages if not package.is_crate}
         found: dict[str, list[tuple[File, tuple[str, ...]]]] = defaultdict(list)
         for file in self.snapshot.files.values():
-            if file.language is Language.PYTHON:
+            if file.language in {Language.PYTHON, Language.RUST, *ASSEMBLY}:
                 continue
             folder = file.path.rpartition("/")[0]
             while folder and folder not in folders:
@@ -575,7 +595,16 @@ def _self_receivers(language: Language) -> frozenset[str]:
 
 
 def same_family(a: File, b: File) -> bool:
-    return (a.language is Language.PYTHON) == (b.language is Language.PYTHON)
+    return _family(a.language) == _family(b.language)
+
+
+def _family(language: Language) -> Language:
+    """JavaScript and TypeScript use each other's code."""
+    if language in {Language.TYPESCRIPT, Language.TSX}:
+        return Language.JAVASCRIPT
+    if language is Language.INTEL_ASSEMBLY:
+        return Language.ASSEMBLY
+    return language
 
 
 def _module_parts(file: File) -> tuple[str, ...]:
