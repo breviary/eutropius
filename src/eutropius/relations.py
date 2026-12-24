@@ -64,7 +64,7 @@ class Relations:
                 return "\n".join(_section(f"strings that contain `{target}` are used by", users))
             return f"strings that contain `{target}` exist, but nothing in the code uses them"
         if not found:
-            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++, Java, smali and assembly files"
+            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++, Java, Go, smali and assembly files"
         if len(found) > 1 and len({symbol.address for symbol in found}) == 1:
             # No address tells them apart: one method from several traits, or `#[cfg]` variants.
             return "\n\n".join("\n".join(self._walk(s, direction, steps, tests)) for s in found)
@@ -213,6 +213,8 @@ class Relations:
 
     def _family(self, symbol: Symbol, tests: bool) -> list[str]:
         """Subclasses of a class. For a method, the subclasses that define their own version."""
+        if symbol.file.language is Language.GO:
+            return self._satisfied(symbol, tests)
         owner = symbol
         if symbol.kind is SymbolKind.METHOD and symbol.file.language is Language.CPP:
             owner = self.resolver.cpp.owner(symbol) or symbol
@@ -265,6 +267,22 @@ class Relations:
                     f" checked: {len(others)}",
                 ]
         return [title, *_by_path(sorted(entries))] if entries else []
+
+    def _satisfied(self, symbol: Symbol, tests: bool) -> list[str]:
+        """Go types implement an interface by having its methods, without saying so."""
+        rules = self.resolver.go
+        for title, found in (
+            ("satisfies, and may be called through:", rules.interfaces(symbol)),
+            ("implemented in:", rules.implementations(symbol) if symbol.kind is SymbolKind.METHOD else []),
+            ("implemented by:", rules.implementers(symbol) if symbol.kind is SymbolKind.CLASS else []),
+        ):
+            entries = [
+                (s.file.path, f"{s.qualname} L{s.start_line}")
+                for s in found if tests or not self._is_test(s.file, s)
+            ]
+            if entries:
+                return [title, *_by_path(sorted(entries))]
+        return []
 
     def _owner_id(self, method: Symbol) -> int | None:
         if method.file.language is Language.CPP and (owner := self.resolver.cpp.owner(method)):

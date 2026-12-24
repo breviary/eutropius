@@ -18,6 +18,7 @@ class Language(StrEnum):
     CPP = "c++"
     """C too, and what decompilers write."""
     JAVA = "java"
+    GO = "go"
     SMALI = "smali"
     """The bytecode of Android as text."""
 
@@ -119,7 +120,7 @@ class BindingFact:
 
 @dataclass(frozen=True, slots=True)
 class Package:
-    """A `package.json` or `Cargo.toml`: the name its folder is imported by, and what it installs."""
+    """A `package.json`, `Cargo.toml` or `go.mod`: the name its folder is imported by, and what it installs."""
 
     manifest: str
     name: str
@@ -134,6 +135,14 @@ class Package:
     @property
     def is_crate(self) -> bool:
         return self.manifest.endswith(".toml")
+
+    @property
+    def is_go(self) -> bool:
+        return self.manifest.endswith(".mod")
+
+    @property
+    def is_script(self) -> bool:
+        return self.manifest.endswith(".json")
 
 
 @dataclass(slots=True)

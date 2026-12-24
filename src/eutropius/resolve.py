@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from .assembly_names import ASSEMBLY, AssemblyNames
 from .cpp_types import CppTypes, is_constructor
 from .extract import SUFFIXES, PythonExtractor, ScriptExtractor
+from .go_types import GoTypes
 from .java_types import JavaTypes
 from .model import (
     DEFAULT_EXPORT,
@@ -99,6 +100,7 @@ class Resolver:
         self.rust = RustTypes(snapshot)
         self.cpp = CppTypes(snapshot)
         self.assembly = AssemblyNames(snapshot)
+        self.go = GoTypes(snapshot)
         self.java = JavaTypes(snapshot)
         self.smali = SmaliNames(snapshot)
         self._by_stem: dict[str, list[File]] = {}
@@ -227,12 +229,12 @@ class Resolver:
         )
         return Resolution(methods, Confidence.GUESS)
 
-    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | JavaTypes | SmaliNames | None:
+    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | GoTypes | JavaTypes | SmaliNames | None:
         if language in ASSEMBLY:
             return self.assembly
         return {
             Language.RUST: self.rust, Language.CPP: self.cpp, Language.JAVA: self.java,
-            Language.SMALI: self.smali,
+            Language.GO: self.go, Language.SMALI: self.smali,
         }.get(language)
 
     @staticmethod
@@ -539,7 +541,7 @@ class Resolver:
         segments = written.split("/")
         size = 2 if written.startswith("@") and segments[0] != "@" else 1
         name, inner = "/".join(segments[:size]), segments[size:]
-        packages = [p for p in self.snapshot.packages if not p.is_crate]
+        packages = [p for p in self.snapshot.packages if p.is_script]
         if own := [package for package in packages if package.name == name]:
             return self._package_file(own[0].folder, inner)
         if ":" in name or any(name in package.dependencies for package in packages):
@@ -562,10 +564,10 @@ class Resolver:
     @cached_property
     def _package_files(self) -> dict[str, list[tuple[File, tuple[str, ...]]]]:
         """Script files by package. Packages nest: a file belongs to the innermost one."""
-        folders = {package.folder for package in self.snapshot.packages if not package.is_crate}
+        folders = {package.folder for package in self.snapshot.packages if package.is_script}
         found: dict[str, list[tuple[File, tuple[str, ...]]]] = defaultdict(list)
         for file in self.snapshot.files.values():
-            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, Language.JAVA, Language.SMALI, *ASSEMBLY}:
+            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, Language.GO, Language.JAVA, Language.SMALI, *ASSEMBLY}:
                 continue
             folder = file.path.rpartition("/")[0]
             while folder and folder not in folders:

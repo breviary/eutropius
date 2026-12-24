@@ -1047,6 +1047,127 @@ def test_java(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store.close()
 
 
+GO = {
+    "go.mod": "module example.com/shop // the name of this folder\n\ngo 1.26\n",
+    "store/store.go": """package store
+
+type Item struct{ Name string }
+
+func (i *Item) Label() string { return i.Name }
+
+type Shelf[T any] struct {
+	base
+	items []T
+}
+
+type base struct{ size int }
+
+func (b base) Size() int { return b.size }
+
+func (s *Shelf[T]) All() []T { return s.items }
+
+type Labeled interface {
+	Label() string
+}
+
+func Map[A, B any](from []A, change func(A) B) (to []B) {
+	for _, one := range from {
+		to = append(to, change(one))
+	}
+	return
+}
+""",
+    "store/other.go": """package store
+
+type Box struct{ Item }
+
+type Number int
+
+func (n Number) Label() int { return int(n) }
+""",
+    "main.go": """package main
+
+import (
+	"slices"
+	"strings"
+
+	stock "example.com/shop/store"
+)
+
+const low, high = 1, 2
+
+func looped(s stock.Shelf[*stock.Item]) int {
+	for _, item := range s.All() {
+		item.Label()
+	}
+	return s.Size() + high
+}
+
+func mapped(s *stock.Shelf[stock.Item]) {
+	boxes := stock.Map[stock.Item, stock.Box](s.All(), func(i stock.Item) stock.Box { return stock.Box{Item: i} })
+	boxes[0].Label()
+	told := stock.Map(boxes, func(b stock.Box) stock.Number { return 1 })
+	told[0].Label()
+}
+
+func outside(items []stock.Item, l stock.Labeled) {
+	slices.Values(items)
+	var b strings.Builder
+	b.Label()
+	l.Label()
+}
+
+func switched(x any) {
+	type args struct{ name string }
+	switch v := x.(type) {
+	case stock.Number:
+		v.Label()
+	case *stock.Item:
+		v.Label()
+	}
+	_ = new(args{name: "new takes a value since Go 1.26"}.name)
+}
+""",
+    "main_test.go": """package main
+
+func TestLooped() { looped(nil) }
+""",
+}
+
+
+def test_go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for path, content in GO.items():
+        (tmp_path / "code" / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "code" / path).write_text(content)
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    store = Store(tmp_path / "code")
+    store.sync()
+
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+
+        def users(name: str) -> str:
+            return relations.answer(name, Direction.USERS)
+
+        item, number = users("Item.Label"), users("Number.Label")
+        assert "looped L" in item, "type arguments reach what a method returns"
+        assert "mapped L21" in item, "through an embedded struct"
+        assert "switched L" in item and "switched L" in number, "each case has its own type"
+        assert "mapped L23" in number, "type parameters are inferred from a function literal"
+        assert "outside" not in number, "a method of the library"
+        above = item.partition("satisfies, and may be called through:")[2]
+        assert "Labeled.Label L" in above and "satisfies" not in number, "returns another type"
+        implemented = users("Labeled").partition("implemented by:")[2].partition("step 1")[0]
+        assert "Item L" in implemented and "Box L" in implemented and "Number" not in implemented
+        assert "outside L" in users("Labeled.Label")
+        assert "looped L" in users("base.Size") and "looped L" in users("high")
+        assert "mapped L" in users("Map") and "mapped L" in users("Box.Item")
+        assert "switched L" in users("args"), "a file with syntax the grammar does not know"
+        assert "in the tests of 1 files" in users("looped")
+        assert "maybe" not in "".join(map(users, ("Item.Label", "base.Size", "Map", "Shelf.All")))
+    store.close()
+
+
 # A module without names, built by clang from this:
 #   void print(const char *text);
 #   static int twice(int x) { print("twice called"); return x * 2; }

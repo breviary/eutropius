@@ -21,7 +21,7 @@ INSTRUCTIONS = (
 
 RELATIONS_DESCRIPTION = """\
 Relations of one function, method, class or trait (Python, JavaScript, TypeScript, Rust,
-C, C++, Java, smali) or assembly label, also of a disassembled program, current with edits.
+C, C++, Go, Java, smali) or assembly label, also of a disassembled program, current with edits.
 
 target: `path::Class.method`, `Class.method` or `name`. For a program without source also the text of a string.
 direction: `users` (who calls or reads it, who overrides or subclasses it) or `uses`.

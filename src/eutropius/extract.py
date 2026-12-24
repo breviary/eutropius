@@ -17,6 +17,7 @@ from tree_sitter import Node, Parser, Query, QueryCursor
 
 from .assembly import extract_assembly
 from .cpp import extract_cpp
+from .go import extract_go
 from .java import extract_java
 from .model import (
     DEFAULT_EXPORT,
@@ -49,6 +50,7 @@ SUFFIXES: dict[str, Language] = {
     ".rs": Language.RUST,
     ".s": Language.ASSEMBLY,
     ".java": Language.JAVA,
+    ".go": Language.GO,
     ".smali": Language.SMALI,
     ".asm": Language.INTEL_ASSEMBLY,
     ".nasm": Language.INTEL_ASSEMBLY,
@@ -82,6 +84,8 @@ def extract(source: bytes, language: Language) -> FileFacts:
         return extract_assembly(source, is_intel=language is Language.INTEL_ASSEMBLY)
     if language is Language.JAVA:
         return extract_java(source)
+    if language is Language.GO:
+        return extract_go(source)
     if language is Language.SMALI:
         return extract_smali(source)
     if language is Language.CPP:

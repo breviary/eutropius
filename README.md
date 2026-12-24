@@ -1,10 +1,15 @@
-<h1 align="center">eutropius</h1>
+<h1 align="center">eutropius: code graph MCP server for Claude Code</h1>
 
 <p align="center"><strong>Who calls this? What breaks if I change it? One call. Half the tokens.</strong></p>
 
 <p align="center">
-A living graph of your code for Claude Code and any other MCP client.<br>
-Callers, overrides and the reach of a change, with exact lines. 100% local. Never stale.
+A living code graph and call graph for Claude Code and any other MCP client.<br>
+Callers, overrides and the impact of a change, with exact lines. 100% local. Never stale.
+</p>
+
+<p align="center">
+Python · JavaScript · TypeScript · Go · Rust · C · C++ · Java · assembly<br>
+and without source: <code>.exe</code> · <code>.dll</code> · <code>.so</code> · <code>.wasm</code> · <code>.apk</code> · <code>.dex</code>
 </p>
 
 ---
@@ -88,7 +93,7 @@ In 54 Django commits, the 5 test files it picked included one that the commit it
 **72%** of cases, out of about 850 test files. It is a fast first check, not a replacement for your
 full test run.
 
-## Read a program without its source
+## Reverse engineering: read a program without its source
 
 `.exe`, `.dll` and `.so` files become assembly that your agent can ask about, `.wasm` files
 too, and `.apk` and `.dex` files become smali. Nothing else has to be installed:
@@ -148,6 +153,7 @@ The 92% comes from a single question, which Claude Code alone read differently.
 | C: [lua](https://github.com/lua/lua), [zlib](https://github.com/madler/zlib), [cJSON](https://github.com/DaveGamble/cJSON) | clang, 13,360 uses | 98.1% listed: 97.4% as fact, 0.7% as `maybe` |
 | C++: [pugixml](https://github.com/zeux/pugixml), [jsoncpp](https://github.com/open-source-parsers/jsoncpp), [tinyxml2](https://github.com/leethomason/tinyxml2), [yaml-cpp](https://github.com/jbeder/yaml-cpp), [fmt](https://github.com/fmtlib/fmt) | clang, 22,092 uses | 95.9% listed: 93.3% as fact, 2.6% as `maybe` |
 | Java: [RxJava](https://github.com/ReactiveX/RxJava), [commons-lang](https://github.com/apache/commons-lang), [jsoup](https://github.com/jhy/jsoup) | bytecode from javac, 25,640 calls | 99.9% listed: 98.9% as fact, 1.0% as `maybe` |
+| Go: [caddy](https://github.com/caddyserver/caddy), [client_golang](https://github.com/prometheus/client_golang), [gin](https://github.com/gin-gonic/gin), [bbolt](https://github.com/etcd-io/bbolt), [lo](https://github.com/samber/lo), [cobra](https://github.com/spf13/cobra), [bubbletea](https://github.com/charmbracelet/bubbletea), [chi](https://github.com/go-chi/chi) | the type checker of Go, 89,553 uses | all listed but 3: 99.9% as fact, 0.1% as `maybe` |
 | Three stripped `.exe` files, x86-64 | the compiler's list of 18,570 functions | all found but one |
 | | another disassembler, 39,408 pairs of caller and callee | all listed as fact but one |
 | [NewPipe](https://github.com/TeamNewPipe/NewPipe) as `.apk`, 11,501 classes | dexdump, 289,063 pairs of method and what it uses | all listed as fact |
@@ -166,6 +172,10 @@ the usual reason.
 
 Of the facts about Java, 0.1% differed from the bytecode. The comparison leaves out constructors that
 the compiler adds. The first run on unseen jsoup listed 96% as fact.
+
+None of the facts about Go were wrong. All eight projects guided the design in the end. The comparison
+leaves out the fields of structs without a name, which are not indexed. Of 837 pairs of an interface
+and a type that implements it, 835 were found.
 
 One of the `.exe` files, [ripgrep](https://github.com/BurntSushi/ripgrep), was not used while
 building this, and nothing was missing in it. In a 32-bit `.exe`, which has no table of functions, 97%
@@ -186,14 +196,16 @@ and without it, for 7% more tokens. `check` made no measurable difference either
 
 ## Good to know
 
-Early release. Python, JavaScript, TypeScript, Rust, C, C++, Java, smali and assembly (GNU, NASM and
-MASM syntax), on Windows, macOS and Linux, with Python 3.11 or newer and git.
+Early release. Python, JavaScript, TypeScript, Go, Rust, C, C++, Java, smali and assembly (GNU, NASM
+and MASM syntax), on Windows, macOS and Linux, with Python 3.11 or newer and git.
 
 - Return types are followed when they are declared, or when every `return` makes its type plain.
 - Rust needs no build: macros are read as written, so what a macro generates is not seen.
 - C and C++ need no build either. Operators written as signs, such as `a << b`, are not listed.
 - Java needs no build and no JDK. What a library returns is unknown, unless it comes from a type of
   yours, as in `List<Item>`. A constructor is asked for as `Item.<init>`, any use as `Item`.
+- Go needs no build and no Go. A type is listed with the interfaces it satisfies. A name that is defined
+  once for each platform is listed with all its versions.
 - Programs are read for x86, x86-64 and ARM64. Packed or encrypted ones have to be unpacked first, and
   strings are not found in 32-bit `.so` files.
 - Assembly labels are joined with the `extern` functions of Rust that call them. A jump to an address
@@ -212,6 +224,7 @@ uv run python bench/runtime.py record PROJECT TRACE COMMAND...
 uv run python bench/runtime.py compare PROJECT TRACE
 uv run python bench/rust_analyzer.py PROJECT INDEX
 uv run --with libclang python bench/libclang.py PROJECT -I FOLDER -- -std=c++17
+uv run python bench/go_types.py PROJECT
 uv run python bench/localize.py CLONE
 ```
 

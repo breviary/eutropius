@@ -108,7 +108,7 @@ SYMBOL_COLUMNS = """
 """
 
 FILE_TABLES = ("file_paths", "file_texts")
-MANIFESTS = frozenset({"package.json", "deno.json", "Cargo.toml"})
+MANIFESTS = frozenset({"package.json", "deno.json", "Cargo.toml", "go.mod"})
 LISTING = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
 
 LOCK_PATIENCE_SECONDS = 60
@@ -185,6 +185,16 @@ def _read_crate(path: Path) -> tuple[str, str, str]:
     package, library = content.get("package", {}), content.get("lib", {})
     name = library.get("name") or package.get("name") or ""
     return name, " ".join(content.get("dependencies", {})), library.get("path") or "src/lib.rs"
+
+
+def _read_module(path: Path) -> str:
+    """The import path that a `go.mod` gives its folder."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        return ""
+    words = (line.partition("//")[0].split() for line in lines)
+    return next((w[1].strip('"`') for w in words if len(w) == 2 and w[0] == "module"), "")
 
 
 class Store:
@@ -284,6 +294,10 @@ class Store:
         for path, stat in found.items():
             if path.endswith(".toml"):
                 row = (path, stat.st_size, stat.st_mtime_ns, *_read_crate(self.root / path))
+                packages.append(row)
+                continue
+            if path.endswith(".mod"):
+                row = (path, stat.st_size, stat.st_mtime_ns, _read_module(self.root / path), "", "")
                 packages.append(row)
                 continue
             try:
@@ -758,18 +772,19 @@ class Snapshot:
         rows = self.db.execute(
             "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
             " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?"
-            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?, ?)"
+            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?, ?, ?)"
             " UNION SELECT id FROM files WHERE language = ? AND path LIKE '%test%'"
             " UNION SELECT r.file_id FROM refs r JOIN files f ON f.id = r.file_id"
             " WHERE r.name GLOB '*Test' AND r.kind = ? AND f.language = ?"
             " AND EXISTS (SELECT 1 FROM imports i WHERE i.file_id = f.id AND i.alias = r.name"
             " AND i.module LIKE '%junit%' OR i.file_id = f.id AND i.module LIKE '%.testng%')"
-            " UNION SELECT id FROM files WHERE language = ? AND '/' || path LIKE '%/test/%'",
+            " UNION SELECT id FROM files WHERE language = ? AND '/' || path LIKE '%/test/%'"
+            " UNION SELECT id FROM files WHERE language = ? AND path GLOB '*_test.go'",
             (
                 SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL,
                 Language.RUST, Language.ASSEMBLY, Language.INTEL_ASSEMBLY,
-                Language.CPP, Language.SMALI, Language.CPP,
-                RefKind.REFERENCE, Language.JAVA, Language.JAVA,
+                Language.CPP, Language.SMALI, Language.GO, Language.CPP,
+                RefKind.REFERENCE, Language.JAVA, Language.JAVA, Language.GO,
             ),
         )
         return {file_id for (file_id,) in rows}
