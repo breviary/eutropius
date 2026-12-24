@@ -4,7 +4,7 @@
 
 <p align="center">
 One call. The right code, its exact lines, and everyone who uses it.<br>
-Answers <strong>8x to 28x smaller</strong> than the files they replace. 100% local. Never stale.
+Answers <strong>7x to 28x smaller</strong> than the files they replace. 100% local. Never stale.
 </p>
 
 ---
@@ -30,11 +30,11 @@ That is all. No server, no Docker, no API key, no configuration. Works with any 
 ```text
 > explore("Snapshot.aliases_of")
 
-## src/eutropius/store.py::Snapshot.aliases_of L601-603 (method)
+## src/eutropius/store.py::Snapshot.aliases_of L605-607 (method)
 def aliases_of(self, name: str) -> set[str]:
         rows = self.db.execute("SELECT DISTINCT alias FROM imports WHERE name = ?", (name,))
         return {row[0] for row in rows}
-used by: src/eutropius/resolve.py: Resolver.callers L71, Resolver._default_names L109
+used by: src/eutropius/resolve.py: Resolver.callers L70, Resolver._default_names L108
 ```
 
 Source, line range and callers in a single answer. Ask by name, by path, or in plain words.
@@ -59,11 +59,11 @@ the code as it was before the commit.
 
 | | [click](https://github.com/pallets/click) | [httpx](https://github.com/encode/httpx) | [hono](https://github.com/honojs/hono) | [zustand](https://github.com/pmndrs/zustand) |
 |---|---:|---:|---:|---:|
-| Median answer | 5,857 chars | 2,458 chars | 3,874 chars | 1,548 chars |
+| Median answer | 5,857 chars | 2,399 chars | 4,532 chars | 1,458 chars |
 | Files the commit changed | 168,242 chars | 42,348 chars | 32,724 chars | 21,187 chars |
-| **Smaller by** | **28x** | **17x** | **8x** | **13x** |
-| Answer contains code from a changed file | 82% | 56% | 72% | 64% |
-| Changed files that the answer names | 78% | 68% | 77% | 63% |
+| **Smaller by** | **28x** | **17x** | **7x** | **14x** |
+| Answer contains code from a changed file | 84% | 60% | 74% | 64% |
+| Changed files that the answer names | 80% | 69% | 78% | 75% |
 
 In random samples of 500 calls each from click and httpx, **468 of 470** relations stated as fact
 agree with [jedi](https://github.com/davidhalter/jedi), an independent analyser. For the other two,

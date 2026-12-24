@@ -49,6 +49,7 @@ class Job:
 class Content:
     packed_source: bytes
     facts: FileFacts
+    path_words: str
     file_words: str
     name_words: list[str]
     text_words: list[str]
@@ -94,10 +95,12 @@ def _content(job: Job, source: bytes) -> Content:
             own += source[cursor:start]
             cursor = max(cursor, end)
         texts.append(_joined(own + source[cursor : symbol.end_byte]))
+    path_words = " ".join(words(job.path))
     return Content(
         zlib.compress(source),
         facts,
-        " ".join(words(job.path)) + " " + _joined(source),
+        path_words,
+        f"{path_words} {_joined(source)}",
         [" ".join(words(f"{job.path} {symbol.qualname}")) for symbol in facts.symbols],
         texts,
     )

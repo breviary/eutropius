@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import fmean
 
-from .model import Confidence, Symbol, SymbolKind
+from .model import Confidence, File, Symbol, SymbolKind
 from .prepare import words
 from .resolve import Link, Resolver
 from .store import Snapshot
@@ -26,6 +26,8 @@ _TOKEN = re.compile(r"[\w$./\\:-]+")
 class Selection:
     bodies: list[Symbol]
     mentions: list[Symbol]
+    files: list[File]
+    """Relevant, but there is no symbol in them to show: settings, re-exports, scripts."""
     exact: bool
     """The query only spelled out names, so nothing had to be searched for."""
 
@@ -35,7 +37,7 @@ class Evidence:
     symbols: dict[int, dict[str, float]]
     """Symbol -> query term -> BM25 of its name and own text."""
     files: dict[int, float]
-    """File -> BM25 of its text and of the subjects of its commits."""
+    """File -> BM25 of its path, of its text and of the subjects of its commits."""
     homes: dict[int, tuple[int, int]]
 
     def file_of(self, symbol_id: int) -> int:
@@ -100,10 +102,10 @@ class Explorer:
     def select(self, query: str) -> Selection:
         named, unmatched = self._named(query)
         if named and not unmatched:
-            return Selection(named, [], exact=True)
+            return Selection(named, [], [], exact=True)
         evidence = self._evidence(query)
         if not evidence.symbols:
-            return Selection(named, [], exact=False)
+            return Selection(named, [], self._bare_files(evidence, 0.0), exact=False)
         worth = evidence.worth()
         # What the first pick relates to is likely part of the answer: spread, then pick again.
         self._spread(evidence, self._cover(worth))
@@ -118,8 +120,17 @@ class Explorer:
         return Selection(
             [self.resolver.symbol(i) for i in chosen],
             [self.resolver.symbol(i) for i in mentions],
+            self._bare_files(
+                evidence, min(evidence.files.get(evidence.file_of(i), 0.0) for i in chosen)
+            ),
             exact=False,
         )
+
+    def _bare_files(self, evidence: Evidence, weakest: float) -> list[File]:
+        """Files without symbols that match at least as well as the weakest file shown."""
+        score = {f: evidence.files.get(f.id, 0.0) for f in self.snapshot.files_without_symbols()}
+        found = [f for f, value in score.items() if value and value >= weakest]
+        return sorted(found, key=lambda f: -score[f])
 
     def _evidence(self, query: str) -> Evidence:
         symbols: dict[int, dict[str, float]] = defaultdict(dict)
@@ -129,6 +140,7 @@ class Explorer:
                 for symbol_id, score in self.snapshot.scores(table, term).items():
                     symbols[symbol_id][term] = symbols[symbol_id].get(term, 0.0) + score
             for found in (
+                self.snapshot.scores("file_paths", term),
                 self.snapshot.scores("file_texts", term),
                 self.snapshot.history_scores(term),
             ):
@@ -220,7 +232,7 @@ class Explorer:
 
     def explore(self, query: str, budget_chars: int | None = None) -> str:
         selection = self.select(query)
-        if not selection.bodies:
+        if not selection.bodies and not selection.files:
             return (
                 "No symbol matches. Only Python, JavaScript and TypeScript are indexed. "
                 "Retry with identifiers the code is likely to contain, or use text search."
@@ -239,7 +251,7 @@ class Explorer:
             else:
                 unshown.append(symbol)
         mentions = [s for s in (*unshown, *selection.mentions) if not self._inside(s, shown)]
-        self._mention(page, mentions)
+        self._mention(page, mentions, selection.files)
         return "\n".join(page.parts)
 
     def _cost_of_reading(self, selection: Selection) -> int:
@@ -249,21 +261,24 @@ class Explorer:
         """
         if selection.exact:
             return CLIENT_LIMIT_CHARS
-        files = {symbol.file for symbol in selection.bodies}
+        files = {*(symbol.file for symbol in selection.bodies), *selection.files}
         return sum(self.snapshot.file_size(file) for file in files)
 
-    def _mention(self, page: Page, symbols: list[Symbol]) -> None:
+    def _mention(self, page: Page, symbols: list[Symbol], files: list[File]) -> None:
         """One pointer per file, its best match. The path is the outline query for the rest."""
         best: dict[str, Symbol] = {}
         for symbol in symbols:
             best.setdefault(symbol.file.path, symbol)
-        if best:
-            page.add("## Also relevant, not shown")
-        for line in fold(
-            {path: f"{s.qualname} L{s.start_line}-{s.end_line}" for path, s in best.items()}
-        ):
-            if not page.add(line):
+        entries = {p: f"{s.qualname} L{s.start_line}-{s.end_line}" for p, s in best.items()}
+        entries |= {file.path: "whole file" for file in files}
+        title = "## Also relevant, not shown\n"
+        for line in fold(entries):
+            block = title + line
+            if not page.parts:  # an answer names at least one place, even in a tiny file
+                page.limit = max(page.limit, len(block) + 1)
+            if not page.add(block):
                 return
+            title = ""
 
     def _inside(self, symbol: Symbol, shown: set[int]) -> bool:
         current: Symbol | None = symbol

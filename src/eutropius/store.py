@@ -81,6 +81,9 @@ CREATE VIRTUAL TABLE symbol_names USING fts5(
 CREATE VIRTUAL TABLE symbol_texts USING fts5(
     words, content='', contentless_delete=1, tokenize='porter unicode61'
 );
+CREATE VIRTUAL TABLE file_paths USING fts5(
+    words, content='', contentless_delete=1, tokenize='porter unicode61'
+);
 CREATE VIRTUAL TABLE file_texts USING fts5(
     words, content='', contentless_delete=1, tokenize='porter unicode61'
 );
@@ -102,6 +105,7 @@ SYMBOL_COLUMNS = """
     s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language
 """
 
+FILE_TABLES = ("file_paths", "file_texts")
 MANIFESTS = frozenset({"package.json", "deno.json"})
 LISTING = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
 
@@ -409,7 +413,8 @@ class Store:
                 f"DELETE FROM {table} WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?)",
                 (file_id,),
             )
-        self.db.execute("DELETE FROM file_texts WHERE rowid = ?", (file_id,))
+        for table in FILE_TABLES:
+            self.db.execute(f"DELETE FROM {table} WHERE rowid = ?", (file_id,))
         self.db.execute("DELETE FROM files WHERE id = ?", (file_id,))
 
     def _insert(self, item: Prepared, content: Content) -> None:
@@ -445,9 +450,8 @@ class Store:
             self.db.executemany(
                 f"INSERT INTO {table} (rowid, words) VALUES (?, ?)", enumerate(texts, first)
             )
-        self.db.execute(
-            "INSERT INTO file_texts (rowid, words) VALUES (?, ?)", (file_id, content.file_words)
-        )
+        for table, text in zip(FILE_TABLES, (content.path_words, content.file_words), strict=True):
+            self.db.execute(f"INSERT INTO {table} (rowid, words) VALUES (?, ?)", (file_id, text))
         self.db.executemany(
             "INSERT INTO refs VALUES (?,?,?,?,?,?)",
             [(file_id, row_id(r.scope), r.kind, r.name, r.receiver, r.line) for r in facts.refs],
@@ -675,9 +679,16 @@ class Snapshot:
 
     def _size(self, table: str) -> int:
         if table not in self._sizes:
-            owner = "files" if table == "file_texts" else "symbols"
+            owner = "files" if table in FILE_TABLES else "symbols"
             self._sizes[table] = self.db.execute(f"SELECT count(*) FROM {owner}").fetchone()[0]
         return self._sizes[table]
+
+    def files_without_symbols(self) -> list[File]:
+        rows = self.db.execute(
+            "SELECT path FROM files f WHERE NOT EXISTS"
+            " (SELECT 1 FROM symbols s WHERE s.file_id = f.id) ORDER BY path"
+        )
+        return [self.files[path] for (path,) in rows]
 
     def file_size(self, file: File) -> int:
         return self.db.execute("SELECT size FROM files WHERE id = ?", (file.id,)).fetchone()[0]

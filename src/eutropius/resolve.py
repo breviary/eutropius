@@ -59,8 +59,7 @@ class Resolver:
         self.module = cache(self.module)
         self._by_stem: dict[str, list[File]] = {}
         for file in snapshot.files.values():
-            path = PurePosixPath(file.path)
-            stem = path.parent.name if path.stem in {"__init__", "index"} else path.stem
+            stem = next(reversed(_module_parts(file)), "")
             self._by_stem.setdefault(stem, []).append(file)
 
     # -- relations ---------------------------------------------------------
@@ -445,14 +444,14 @@ def _same_family(a: File, b: File) -> bool:
 
 
 def _module_parts(file: File) -> tuple[str, ...]:
-    path = PurePosixPath(file.path)
-    parts = path.parent.parts
-    return parts if path.stem in {"__init__", "index"} else (*parts, path.stem)
+    *parts, name = file.path.split("/")
+    stem = name.rpartition(".")[0]
+    return tuple(parts) if stem in {"__init__", "index"} else (*parts, stem)
 
 
 def _shared(a: File, b: File) -> int:
     count = 0
-    for left, right in zip(PurePosixPath(a.path).parts, PurePosixPath(b.path).parts, strict=False):
+    for left, right in zip(a.path.split("/"), b.path.split("/"), strict=False):
         if left != right:
             break
         count += 1

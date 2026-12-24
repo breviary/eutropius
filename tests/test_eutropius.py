@@ -183,6 +183,15 @@ def test_history_finds_code_that_lacks_the_words(store: Store, project: Path) ->
     assert ask(store, "fetch teleportation").startswith("## app/db.py::Database.fetch")
 
 
+def test_paths_and_files_without_symbols_are_found(store: Store, project: Path) -> None:
+    for name in ("linear", "trie"):
+        (project / name).mkdir()
+        (project / name / "router.py").write_text("def match():\n    return 'route'\n")
+    (project / "lint.config.js").write_text("export default setup({ strict: true })\n")
+    assert ask(store, "fix linear router").startswith("## linear/router.py::match")
+    assert "lint.config.js: whole file" in ask(store, "lint config")
+
+
 def test_sessions_indexing_at_once_agree(project: Path) -> None:
     for number in range(200):
         source = f"class C{number}:\n" + "".join(
