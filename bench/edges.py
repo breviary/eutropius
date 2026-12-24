@@ -24,7 +24,8 @@ def main() -> None:
     root: Path = options.root.resolve()
     store = Store(root)
     store.sync()
-    project = jedi.Project(root)
+    # Without this, jedi would follow imports into copies installed next to this script.
+    project = jedi.Project(root, sys_path=[str(root), str(root / "src")])
     tally: Counter[str] = Counter()
     examples: list[str] = []
     with store.snapshot() as snapshot:

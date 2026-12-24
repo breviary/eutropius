@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
+from functools import cache
 from pathlib import PurePosixPath
 from typing import ClassVar
 
@@ -12,10 +13,11 @@ import tree_sitter_javascript
 import tree_sitter_python
 import tree_sitter_typescript
 from tree_sitter import Language as Grammar
-from tree_sitter import Node, Parser
+from tree_sitter import Node, Parser, Query, QueryCursor
 
 from .model import (
     DEFAULT_EXPORT,
+    RETURN,
     STAR,
     BindingFact,
     FileFacts,
@@ -48,7 +50,7 @@ GRAMMARS: dict[Language, Grammar] = {
 }
 
 _IDENTIFIER = re.compile(r"[^\W\d][\w$]*")
-_DOTTED = re.compile(r"[^\W\d][\w$]*(\.[^\W\d][\w$]*)*")
+_DOTTED = re.compile(r"[^\W\d][\w$]*(\.#?[^\W\d][\w$]*)*")
 
 
 def language_of(path: str) -> Language | None:
@@ -57,7 +59,15 @@ def language_of(path: str) -> Language | None:
 
 def extract(source: bytes, language: Language) -> FileFacts:
     extractor = PythonExtractor if language is Language.PYTHON else ScriptExtractor
-    return extractor(source).run(Parser(GRAMMARS[language]).parse(source).root_node)
+    grammar = GRAMMARS[language]
+    return extractor(source).run(Parser(grammar).parse(source).root_node, grammar)
+
+
+@cache
+def _query(grammar: Grammar, types: tuple[str, ...]) -> Query:
+    """Grammars differ in the node types they know, JavaScript has no interfaces for one."""
+    known = [name for name in types if grammar.id_for_node_kind(name, True) is not None]
+    return Query(grammar, "[" + " ".join(f"({name})" for name in known) + "] @node")
 
 
 def text(node: Node | None) -> str:
@@ -65,8 +75,6 @@ def text(node: Node | None) -> str:
 
 
 class Extractor(ABC):
-    """Pre-order walk with an explicit stack, so bundled files cannot hit the recursion limit."""
-
     self_receivers: ClassVar[frozenset[str]]
 
     def __init__(self, source: bytes) -> None:
@@ -79,14 +87,26 @@ class Extractor(ABC):
     def handlers(self) -> dict[str, Callable[[Node], int | None]]:
         """Node type -> handler. A handler returns the scope for the node's children."""
 
-    def run(self, root: Node) -> FileFacts:
+    def run(self, root: Node, grammar: Grammar) -> FileFacts:
+        """Visit the nodes that have a handler, parents first.
+
+        The query engine finds them without creating Python objects for all other nodes,
+        which are the large majority.
+        """
         handlers = self.handlers
-        stack: list[tuple[Node, int | None]] = [(root, None)]
-        while stack:
-            node, self.scope = stack.pop()
-            handler = handlers.get(node.type)
-            scope = handler(node) if handler else self.scope
-            stack.extend((child, scope) for child in reversed(node.named_children))
+        captures = QueryCursor(_query(grammar, tuple(handlers))).captures(root)
+        nodes = sorted(
+            (node for group in captures.values() for node in group),
+            key=lambda node: (node.start_byte, -node.end_byte, -node.descendant_count),
+        )
+        enclosing: list[tuple[int, int | None]] = [(root.end_byte, None)]
+        for node in nodes:
+            while len(enclosing) > 1 and enclosing[-1][0] <= node.start_byte:
+                enclosing.pop()
+            self.scope = enclosing[-1][1]
+            scope = handlers[node.type](node)
+            if scope != self.scope:
+                enclosing.append((node.end_byte, scope))
         return self.facts
 
     # -- recording ---------------------------------------------------------
@@ -94,7 +114,7 @@ class Extractor(ABC):
     def add_symbol(self, kind: SymbolKind, name: str, node: Node, body: Node | None) -> int:
         """`node` is the full span (decorators and `export` included)."""
         parent = self.facts.symbols[self.scope] if self.scope is not None else None
-        if kind is SymbolKind.FUNCTION and parent and parent.kind is SymbolKind.CLASS:
+        if kind is SymbolKind.FUNCTION and parent and parent.kind.has_members:
             kind = SymbolKind.METHOD
         head_end = body.start_byte if body else node.end_byte
         head = self.source[node.start_byte : head_end].decode("utf-8", "replace")
@@ -109,31 +129,49 @@ class Extractor(ABC):
                 start_byte=node.start_byte,
                 end_byte=node.end_byte,
                 signature=" ".join(head.split()).rstrip("{: "),
+                visible=self.block_of(node),
             )
         )
         return len(self.facts.symbols) - 1
+
+    def block_of(self, node: Node) -> tuple[int, int] | None:
+        """Lines of the block that limits where a name is visible, if the language has blocks."""
+        return None
 
     def add_ref(self, kind: RefKind, target: Node | None, scope: int | None = None) -> None:
         split = self.split_target(target)
         if split:
             receiver, name = split
-            line = target.start_point[0] + 1 if target else 0
+            # A chained call starts lines above the name that is called.
+            line = target.end_point[0] + 1 if target else 0
             self.facts.refs.append(
                 RefFact(kind, name, receiver, self.scope if scope is None else scope, line)
             )
 
-    def add_binding(self, scope: int | None, variable: str, types: tuple[str, ...]) -> None:
+    def add_binding(
+        self,
+        scope: int | None,
+        variable: str,
+        types: tuple[str, ...],
+        declared: Node | None = None,
+    ) -> None:
+        """`declared` is the declaration, which limits where the variable is visible."""
         if variable and types:
-            self.facts.bindings.append(BindingFact(scope, variable, types))
+            visible = self.block_of(declared) if declared else None
+            self.facts.bindings.append(BindingFact(scope, variable, types, visible))
 
-    def bind_value(self, variable: str, value: Node | None) -> None:
-        """Record `x = Foo()` and `self.x = param`, the two untyped forms that reveal a type."""
+    def bind_value(
+        self, variable: str, value: Node | None, declared: Node | None = None
+    ) -> None:
+        """Record `x = Foo()`, `x = make()` and `self.x = param`, which reveal a type."""
         if value is None:
             return
-        types = self.constructed_types(value)
+        if value.type in {"await", "await_expression"} and value.named_children:
+            value = value.named_children[0]
+        types = self.produced_types(value)
         if not types and value.type == "identifier":
             types = self.types_of(text(value))
-        self.add_binding(self.binding_scope(variable), variable, types)
+        self.add_binding(self.binding_scope(variable), variable, types, declared)
 
     def binding_scope(self, variable: str) -> int | None:
         """`self.x` belongs to the class; anything else to the current scope."""
@@ -173,7 +211,8 @@ class Extractor(ABC):
         """`a.b.c` -> ("a.b", "c"); `f` -> (None, "f")."""
 
     @abstractmethod
-    def constructed_types(self, value: Node) -> tuple[str, ...]: ...
+    def produced_types(self, value: Node) -> tuple[str, ...]:
+        """The class or function that is called, dotted as written. Resolving tells which."""
 
     @staticmethod
     def receiver_text(node: Node | None) -> str:
@@ -182,7 +221,7 @@ class Extractor(ABC):
 
 
 def type_names(annotation: Node | None) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(_IDENTIFIER.findall(text(annotation))))
+    return tuple(dict.fromkeys(m.group() for m in _DOTTED.finditer(text(annotation))))
 
 
 class PythonExtractor(Extractor):
@@ -199,6 +238,7 @@ class PythonExtractor(Extractor):
             "import_statement": self.import_,
             "import_from_statement": self.import_from,
             "assignment": self.assignment,
+            "as_pattern": self.with_alias,
             "typed_parameter": self.parameter,
             "typed_default_parameter": self.parameter,
         }
@@ -210,9 +250,18 @@ class PythonExtractor(Extractor):
 
     def function(self, node: Node) -> int:
         name = text(node.child_by_field_name("name"))
-        return self.add_symbol(
+        symbol = self.add_symbol(
             SymbolKind.FUNCTION, name, self.span(node), node.child_by_field_name("body")
         )
+        self.add_binding(symbol, RETURN, type_names(node.child_by_field_name("return_type")))
+        return symbol
+
+    def with_alias(self, node: Node) -> int | None:
+        """`with open_it() as x`"""
+        alias = node.child_by_field_name("alias")
+        if alias and node.named_children:
+            self.bind_value(self.receiver_text(alias), node.named_children[0])
+        return self.scope
 
     def class_(self, node: Node) -> int:
         name = text(node.child_by_field_name("name"))
@@ -241,7 +290,11 @@ class PythonExtractor(Extractor):
                 alias = text(child.child_by_field_name("alias"))
                 self.facts.imports.append(ImportFact(alias, module, None))
             else:
-                self.facts.imports.append(ImportFact(text(child), text(child), None))
+                module = text(child)
+                self.facts.imports.append(ImportFact(module, module, None))
+                package = module.partition(".")[0]
+                if package != module:  # `import a.b` makes `a` usable as well
+                    self.facts.imports.append(ImportFact(package, package, None))
         return self.scope
 
     def import_from(self, node: Node) -> int | None:
@@ -293,11 +346,11 @@ class PythonExtractor(Extractor):
             return self.split_target(node.child_by_field_name("value"))
         return None
 
-    def constructed_types(self, value: Node) -> tuple[str, ...]:
+    def produced_types(self, value: Node) -> tuple[str, ...]:
         if value.type != "call":
             return ()
-        split = self.split_target(value.child_by_field_name("function"))
-        return (split[1],) if split else ()
+        called = self.receiver_text(value.child_by_field_name("function"))
+        return (called,) if called else ()
 
 
 class ScriptExtractor(Extractor):
@@ -317,6 +370,9 @@ class ScriptExtractor(Extractor):
             "class_declaration": self.class_,
             "abstract_class_declaration": self.class_,
             "class": self.class_,
+            "abstract_method_signature": self.function,
+            "method_signature": self.signature_method,
+            "property_signature": self.signature_member,
             "interface_declaration": self.type_,
             "type_alias_declaration": self.type_,
             "enum_declaration": self.type_,
@@ -344,9 +400,11 @@ class ScriptExtractor(Extractor):
         name = text(node.child_by_field_name("name"))
         if not name:
             return self.scope
-        return self.add_symbol(
+        symbol = self.add_symbol(
             SymbolKind.FUNCTION, name, self.span(node), node.child_by_field_name("body")
         )
+        self.add_binding(symbol, RETURN, type_names(node.child_by_field_name("return_type")))
+        return symbol
 
     def class_(self, node: Node) -> int | None:
         name = text(node.child_by_field_name("name"))
@@ -371,8 +429,52 @@ class ScriptExtractor(Extractor):
     def type_(self, node: Node) -> int | None:
         name = text(node.child_by_field_name("name"))
         body = node.child_by_field_name("body") or node.child_by_field_name("value")
-        self.add_symbol(SymbolKind.TYPE, name, self.span(node), body)
+        symbol = self.add_symbol(SymbolKind.TYPE, name, self.span(node), body)
+        for clause in (c for c in node.named_children if c.type == "extends_type_clause"):
+            for base in clause.named_children:
+                self.add_ref(RefKind.INHERIT, base, symbol)
+        return symbol
+
+    @staticmethod
+    def in_named_type(node: Node) -> bool:
+        """Whether a member belongs to `type X` or `interface X` itself, not to an object type
+        written inside it or anywhere else, which has no name to find it by."""
+        owner = node.parent.parent if node.parent else None
+        while owner and owner.type in {
+            "union_type", "intersection_type", "parenthesized_type", "readonly_type"
+        }:
+            owner = owner.parent
+        return bool(owner) and owner.type in {"type_alias_declaration", "interface_declaration"}
+
+    def signature_method(self, node: Node) -> int | None:
+        """`run(): void` in a type, or an overload in a class."""
+        in_class = node.parent is not None and node.parent.type == "class_body"
+        return self.function(node) if in_class or self.in_named_type(node) else self.scope
+
+    def signature_member(self, node: Node) -> int | None:
+        """`run: () => void` in a type is called like a method, other members are data."""
+        if not self.in_named_type(node):
+            return self.scope
+        name = text(node.child_by_field_name("name"))
+        annotation = node.child_by_field_name("type")
+        if annotation and annotation.named_children:
+            if annotation.named_children[0].type == "function_type":
+                return self.add_symbol(SymbolKind.FUNCTION, name, node, None)
+            self.add_binding(self.scope, f"this.{name}", type_names(annotation))
         return self.scope
+
+    def block_of(self, node: Node) -> tuple[int, int] | None:
+        """Callbacks have no symbol of their own, so their `const` must not leak out."""
+        owner = self.facts.symbols[self.scope] if self.scope is not None else None
+        block = node.parent
+        limits = {"statement_block", "program", *self.function_values}
+        while block and block.type not in limits:
+            block = block.parent
+        if block is None or block.type == "program":
+            return None
+        if owner and block.start_byte <= owner.start_byte:
+            return None
+        return block.start_point[0] + 1, block.end_point[0] + 1
 
     def variable(self, node: Node) -> int | None:
         name = node.child_by_field_name("name")
@@ -387,21 +489,24 @@ class ScriptExtractor(Extractor):
         function = self.function_in(value)
         declaration = node.parent or node
         if function:
-            return self.add_symbol(
+            symbol = self.add_symbol(
                 SymbolKind.FUNCTION,
                 variable,
                 self.span(declaration),
                 function.child_by_field_name("body"),
             )
+            returned = function.child_by_field_name("return_type")
+            self.add_binding(symbol, RETURN, type_names(returned))
+            return symbol
         outer = self.span(declaration).parent
         if self.scope is None and outer and outer.type == "program":
             body = value if value and value.type in {"object", "array"} else None
             self.add_symbol(SymbolKind.VARIABLE, variable, self.span(declaration), body)
         annotation = node.child_by_field_name("type")
         if annotation:
-            self.add_binding(self.scope, variable, type_names(annotation))
+            self.add_binding(self.scope, variable, type_names(annotation), node)
         else:
-            self.bind_value(variable, value)
+            self.bind_value(variable, value, node)
         return self.scope
 
     def function_in(self, value: Node | None) -> Node | None:
@@ -439,7 +544,7 @@ class ScriptExtractor(Extractor):
     def parameter(self, node: Node) -> int | None:
         name = text(node.child_by_field_name("pattern"))
         types = type_names(node.child_by_field_name("type"))
-        self.add_binding(self.scope, name, types)
+        self.add_binding(self.scope, name, types, node)
         if any(child.type == "accessibility_modifier" for child in node.named_children):
             self.add_binding(self.enclosing_class(), f"this.{name}", types)
         return self.scope
@@ -495,9 +600,12 @@ class ScriptExtractor(Extractor):
                 self.facts.imports.append(ImportFact(alias, module, name))
 
     def required_module(self, value: Node | None) -> str:
+        """`require("./x")` and `await import("./x")`"""
+        if value and value.type == "await_expression" and value.named_children:
+            value = value.named_children[0]
         if value is None or value.type != "call_expression":
             return ""
-        if text(value.child_by_field_name("function")) != "require":
+        if text(value.child_by_field_name("function")) not in {"require", "import"}:
             return ""
         arguments = value.child_by_field_name("arguments")
         return self.string(arguments.named_children[0]) if arguments and arguments.named_children else ""
@@ -519,6 +627,22 @@ class ScriptExtractor(Extractor):
     def string(node: Node | None) -> str:
         return text(node).strip("'\"`")
 
+    @staticmethod
+    def receiver_text(node: Node | None) -> str:
+        """`a!.b`, `a?.b` and `(a as T).b` all mean `a.b` here."""
+        names: list[str] = []
+        while node:
+            if node.type in {"non_null_expression", "parenthesized_expression", "as_expression"}:
+                node = node.named_children[0] if node.named_children else None
+            elif node.type == "member_expression":
+                names.append(text(node.child_by_field_name("property")))
+                node = node.child_by_field_name("object")
+            else:
+                names.append(text(node))
+                break
+        value = ".".join(reversed(names))
+        return value if _DOTTED.fullmatch(value) else ""
+
     def split_target(self, node: Node | None) -> tuple[str | None, str] | None:
         if node is None:
             return None
@@ -533,8 +657,9 @@ class ScriptExtractor(Extractor):
             return self.split_target(node.child_by_field_name("name"))
         return None
 
-    def constructed_types(self, value: Node) -> tuple[str, ...]:
-        if value.type != "new_expression":
+    def produced_types(self, value: Node) -> tuple[str, ...]:
+        if value.type not in {"new_expression", "call_expression"}:
             return ()
-        split = self.split_target(value.child_by_field_name("constructor"))
-        return (split[1],) if split else ()
+        field = "constructor" if value.type == "new_expression" else "function"
+        called = self.receiver_text(value.child_by_field_name(field))
+        return (called,) if called else ()

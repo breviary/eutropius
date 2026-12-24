@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import fmean
 
-from .model import Confidence, File, Symbol, SymbolKind
+from .model import Confidence, Symbol, SymbolKind
 from .prepare import words
 from .resolve import Link, Resolver
 from .store import Snapshot
@@ -28,6 +28,35 @@ class Selection:
     mentions: list[Symbol]
     exact: bool
     """The query only spelled out names, so nothing had to be searched for."""
+
+
+@dataclass(slots=True)
+class Evidence:
+    symbols: dict[int, dict[str, float]]
+    """Symbol -> query term -> BM25 of its name and own text."""
+    files: dict[int, float]
+    """File -> BM25 of its text and of the subjects of its commits."""
+    homes: dict[int, tuple[int, int]]
+
+    def file_of(self, symbol_id: int) -> int:
+        return self.homes[symbol_id][1]
+
+    def worth(self) -> dict[int, dict[str, float]]:
+        """A symbol counts as much as its file does: file evidence finds the right place more
+        often, symbol evidence finds the right lines in it. In project order, so that `max`
+        and `sorted` settle ties the same way every time."""
+        ordered = sorted(self.symbols, key=lambda symbol_id: self.homes[symbol_id])
+        best = max(self.files.values(), default=0.0)
+        if not best:
+            return {symbol_id: self.symbols[symbol_id] for symbol_id in ordered}
+        worth = {
+            symbol_id: {
+                term: score * self.files.get(self.file_of(symbol_id), 0.0) / best
+                for term, score in terms.items()
+            }
+            for symbol_id, terms in ((i, self.symbols[i]) for i in ordered)
+        }
+        return {i: terms for i, terms in worth.items() if any(terms.values())} or self.symbols
 
 
 @dataclass(slots=True)
@@ -48,6 +77,19 @@ class Page:
         return True
 
 
+def fold(entries: dict[str, str]) -> list[str]:
+    """`path: text` lines that write a shared folder once: `src/app/{a.py: x | b.py: y}`."""
+    folders: dict[str, list[str]] = defaultdict(list)
+    for path, text in entries.items():
+        folder, slash, name = path.rpartition("/")
+        folders[folder + slash].append(f"{name}: {text}")
+    return [
+        f"{folder}{{{' | '.join(files)}}}" if folder and len(files) > 1 else f"{folder}{file}"
+        for folder, files in folders.items()
+        for file in (files if len(files) == 1 or not folder else files[:1])
+    ]
+
+
 class Explorer:
     def __init__(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
@@ -59,15 +101,19 @@ class Explorer:
         named, unmatched = self._named(query)
         if named and not unmatched:
             return Selection(named, [], exact=True)
-        worth = self._worth(query)
-        if not worth:
+        evidence = self._evidence(query)
+        if not evidence.symbols:
             return Selection(named, [], exact=False)
+        worth = evidence.worth()
+        # What the first pick relates to is likely part of the answer: spread, then pick again.
+        self._spread(evidence, self._cover(worth))
+        worth = evidence.worth()
         totals = {symbol_id: sum(terms.values()) for symbol_id, terms in worth.items()}
-        chosen = self._cover(worth, average=fmean(totals.values()))
+        chosen = self._cover(worth)
         weakest = min(totals[i] for i in chosen)
         mentions = sorted(
             (i for i, total in totals.items() if total >= weakest and i not in chosen),
-            key=lambda i: (-totals[i], i),
+            key=lambda i: -totals[i],
         )
         return Selection(
             [self.resolver.symbol(i) for i in chosen],
@@ -75,44 +121,75 @@ class Explorer:
             exact=False,
         )
 
-    def _worth(self, query: str) -> dict[int, dict[str, float]]:
-        """Symbol -> query term -> evidence, from its name, its own text and its file."""
-        worth: dict[int, dict[str, float]] = defaultdict(dict)
-        by_file: dict[str, dict[int, float]] = {}
+    def _evidence(self, query: str) -> Evidence:
+        symbols: dict[int, dict[str, float]] = defaultdict(dict)
+        files: dict[int, float] = defaultdict(float)
         for term in dict.fromkeys(words(query)):
-            by_file[term] = self.snapshot.scores("file_texts", term)
             for table in ("symbol_names", "symbol_texts"):
                 for symbol_id, score in self.snapshot.scores(table, term).items():
-                    worth[symbol_id][term] = worth[symbol_id].get(term, 0.0) + score
-        file_of = self.snapshot.file_ids(worth)
-        for symbol_id, terms in worth.items():
-            for term, files in by_file.items():
-                if score := files.get(file_of[symbol_id]):
-                    terms[term] = terms.get(term, 0.0) + score
-        return worth
+                    symbols[symbol_id][term] = symbols[symbol_id].get(term, 0.0) + score
+            for found in (
+                self.snapshot.scores("file_texts", term),
+                self.snapshot.history_scores(term),
+            ):
+                for file_id, score in found.items():
+                    files[file_id] += score
+        return Evidence(symbols, files, self.snapshot.homes())
+
+    def _spread(self, evidence: Evidence, seeds: list[int]) -> None:
+        """Pass evidence on to callers, callees and files that usually change together."""
+        origin = {seed: dict(evidence.symbols[seed]) for seed in seeds}
+        for seed, terms in origin.items():
+            symbol = self.resolver.symbol(seed)
+            related = {
+                link.symbol.id
+                for link in (*self.resolver.callees(symbol), *self.resolver.callers(symbol))
+                if link.symbol and link.confidence is Confidence.RESOLVED
+            }
+            for other in related:
+                for term, score in terms.items():
+                    received = score / (1 + len(related))
+                    mine = evidence.symbols[other]
+                    mine[term] = mine.get(term, 0.0) + received
+        homes = dict.fromkeys(evidence.file_of(seed) for seed in seeds)
+        strength = {file_id: evidence.files.get(file_id, 0.0) for file_id in homes}
+        for file_id, score in strength.items():
+            for other, share in self.snapshot.changed_with(file_id).items():
+                evidence.files[other] += score * share
 
     @staticmethod
-    def _cover(worth: dict[int, dict[str, float]], average: float) -> list[int]:
+    def _cover(worth: dict[int, dict[str, float]]) -> list[int]:
         """Add the symbol that explains most of what is still unexplained.
 
         Stops once the next one would add less than an average match is worth by itself.
         Near duplicates add nothing, so they never take space.
         """
-        covered: dict[str, float] = defaultdict(float)
-        chosen: list[int] = []
-
-        def gain(symbol_id: int) -> float:
-            return sum(max(0.0, s - covered[t]) for t, s in worth[symbol_id].items())
-
-        while True:
-            best = max(worth, key=lambda i: (gain(i), -i))
-            if gain(best) <= average and chosen:
-                return chosen
+        totals = {symbol_id: sum(terms.values()) for symbol_id, terms in worth.items()}
+        average = fmean(totals.values())
+        first = max(totals, key=lambda i: totals[i])
+        covered = dict(worth[first])
+        chosen = [first]
+        # A gain never exceeds the total and only shrinks, so what is too weak stays out.
+        candidates = {i: worth[i] for i, total in totals.items() if total > average and i != first}
+        while candidates:
+            gains = {
+                symbol_id: sum(
+                    score - covered.get(term, 0.0)
+                    for term, score in terms.items()
+                    if score > covered.get(term, 0.0)
+                )
+                for symbol_id, terms in candidates.items()
+            }
+            best = max(gains, key=lambda i: gains[i])
+            if gains[best] <= average:
+                break
             chosen.append(best)
             for term, score in worth[best].items():
-                covered[term] = max(covered[term], score)
-            if len(chosen) == len(worth):
-                return chosen
+                covered[term] = max(covered.get(term, 0.0), score)
+            candidates = {
+                i: terms for i, terms in candidates.items() if gains[i] > average and i != best
+            }
+        return chosen
 
     def _named(self, query: str) -> tuple[list[Symbol], bool]:
         """Symbols the query spells out, rarest names first, and whether words are left over."""
@@ -154,7 +231,10 @@ class Explorer:
         for symbol in selection.bodies:
             if self._inside(symbol, shown):
                 continue
-            if not unshown and page.add(self._detail(symbol, complete=selection.exact)):
+            detail = self._detail(symbol, complete=selection.exact)
+            if not shown:  # the best match is worth its relations even in a tiny file
+                page.limit = min(max(page.limit, len(detail) + 1), CLIENT_LIMIT_CHARS)
+            if not unshown and page.add(detail):
                 shown.add(symbol.id)
             else:
                 unshown.append(symbol)
@@ -173,14 +253,16 @@ class Explorer:
         return sum(self.snapshot.file_size(file) for file in files)
 
     def _mention(self, page: Page, symbols: list[Symbol]) -> None:
-        by_file: dict[File, list[Symbol]] = defaultdict(list)
+        """One pointer per file, its best match. The path is the outline query for the rest."""
+        best: dict[str, Symbol] = {}
         for symbol in symbols:
-            by_file[symbol.file].append(symbol)
-        if by_file:
+            best.setdefault(symbol.file.path, symbol)
+        if best:
             page.add("## Also relevant, not shown")
-        for file, members in by_file.items():
-            names = ", ".join(f"{s.qualname} L{s.start_line}-{s.end_line}" for s in members)
-            if not page.add(f"{file.path}: {names}"):
+        for line in fold(
+            {path: f"{s.qualname} L{s.start_line}-{s.end_line}" for path, s in best.items()}
+        ):
+            if not page.add(line):
                 return
 
     def _inside(self, symbol: Symbol, shown: set[int]) -> bool:
@@ -219,19 +301,19 @@ class Explorer:
             for link in group:
                 name = link.symbol.qualname if link.symbol else "(module)"
                 places[link.file.path][name].add(link.line)
-            entries: list[str] = []
+            entries: dict[str, str] = {}
             used = 0
             for path, names in places.items():
-                inner = ", ".join(
+                entry = ", ".join(
                     f"{name} L{','.join(map(str, sorted(at)))}" if at_line else name
                     for name, at in names.items()
                 )
-                entry = f"{path}: {inner}"
                 used += len(entry)
                 if room is not None and entries and used > room:
-                    entries.append(f"(+{len(places) - len(entries)} more files)")
                     break
-                entries.append(entry)
+                entries[path] = entry
             if entries:
-                lines.append(f"{label}: {'; '.join(entries)}")
+                left = len(places) - len(entries)
+                more = f"; +{left} more files" if left else ""
+                lines.append(f"{label}: {'; '.join(fold(entries))}{more}")
         return lines

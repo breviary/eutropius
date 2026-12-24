@@ -25,6 +25,10 @@ class SymbolKind(StrEnum):
         """Containers hold members and are shown as an outline, not as a body."""
         return self is SymbolKind.CLASS
 
+    @property
+    def has_members(self) -> bool:
+        return self in {SymbolKind.CLASS, SymbolKind.TYPE}
+
 
 class RefKind(StrEnum):
     CALL = "call"
@@ -41,6 +45,8 @@ class Confidence(StrEnum):
 
 DEFAULT_EXPORT = "default"
 STAR = "*"
+RETURN = "return"
+"""Binding name for what a function returns. A keyword, so no variable can have it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +60,8 @@ class SymbolFact:
     start_byte: int
     end_byte: int
     signature: str
+    visible: tuple[int, int] | None = None
+    """First and last line of the block that contains it. None: the whole parent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,11 +85,22 @@ class ImportFact:
 
 @dataclass(frozen=True, slots=True)
 class BindingFact:
-    """`variable` holds an instance of one of `types` inside `scope`."""
+    """`variable` holds an instance of one of `types`, or what they return, inside `scope`."""
 
     scope: int | None
     variable: str
     types: tuple[str, ...]
+    visible: tuple[int, int] | None = None
+    """First and last line of the block that contains it. None: the whole scope."""
+
+
+@dataclass(frozen=True, slots=True)
+class Package:
+    """A `package.json`: the name its folder is imported by, and what it installs."""
+
+    folder: str
+    name: str
+    dependencies: frozenset[str]
 
 
 @dataclass(slots=True)

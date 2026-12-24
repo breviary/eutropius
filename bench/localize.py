@@ -7,6 +7,7 @@ subject, compare with the files the commit modified. Work happens in temporary w
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import tempfile
 import time
@@ -15,14 +16,16 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from statistics import mean, median
+from statistics import fmean, median
 
 from eutropius.explore import Explorer
 from eutropius.extract import language_of
 from eutropius.store import Store
 
 
-MENTIONS = "## Also relevant, not shown"
+BODY = re.compile(r"## (.+?)::.+ L(\d+)-(\d+) \((?!class)")
+GAP = re.compile(r"\.\.\. L(\d+)-(\d+)")
+HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +37,11 @@ class Case:
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    any_body: bool
-    any_listed: bool
+    file_shown: bool
     recall: float
+    edits_shown: float | None
     answer_chars: int
-    gold_chars: int
+    touched_chars: int
     seconds: float
 
 
@@ -48,14 +51,20 @@ def git(repo: Path, *arguments: str) -> str:
 
 
 def cases(repo: Path, limit: int) -> list[Case]:
+    log = git(
+        repo, "log", "origin/HEAD", "--no-merges", "--min-parents=1", "--diff-filter=M",
+        "--name-only", "--format=%x00%H%x09%s",
+    )
     found: list[Case] = []
-    for line in git(repo, "log", "origin/HEAD", "--no-merges", "--min-parents=1", "--format=%H%x09%s").splitlines():
-        commit, _, subject = line.partition("\t")
-        changed = git(repo, "show", "--format=", "--name-only", "--diff-filter=M", commit)
-        files = frozenset(path for path in changed.splitlines() if language_of(path))
+    for entry in log.split("\0")[1:]:
+        head, *changed = entry.splitlines()
+        commit, _, subject = head.partition("\t")
+        files = frozenset(path for path in changed if language_of(path))
         if files:
             found.append(Case(commit, subject, files))
-    return found[:limit]
+        if len(found) == limit:
+            break
+    return found
 
 
 def run(repo: Path, case: Case) -> Outcome:
@@ -67,18 +76,60 @@ def run(repo: Path, case: Case) -> Outcome:
         answer = Explorer(snapshot).explore(case.subject)
     seconds = time.perf_counter() - started
     store.close()
-    lines = answer.splitlines()
-    bodies = {line[3:].split("::")[0] for line in lines if line.startswith("## ") and "::" in line}
-    mentions = lines[lines.index(MENTIONS) + 1 :] if MENTIONS in lines else []
-    listed = bodies | {line.split(": ")[0] for line in mentions}
+    shown = visible(answer)
+    edits = edited_lines(repo, case.commit)
     return Outcome(
-        any_body=bool(case.files & bodies),
-        any_listed=bool(case.files & listed),
-        recall=len(case.files & listed) / len(case.files),
+        file_shown=any(path in case.files for path, _ in shown),
+        recall=sum(mentions(answer, path) for path in case.files) / len(case.files),
+        edits_shown=(
+            fmean(
+                any((path, line) in shown for line in range(first, last + 1))
+                for path, first, last in edits
+            )
+            if edits
+            else None
+        ),
         answer_chars=len(answer),
-        gold_chars=sum((repo / path).stat().st_size for path in case.files),
+        touched_chars=sum((repo / path).stat().st_size for path in case.files),
         seconds=seconds,
     )
+
+
+def visible(answer: str) -> set[tuple[str, int]]:
+    """(path, line) of every source line in the answer, without what an excerpt left out."""
+    lines: set[tuple[str, int]] = set()
+    path = ""
+    for text in answer.splitlines():
+        if text.startswith("## "):
+            match = BODY.match(text)
+            path = match[1] if match else ""
+            if match:
+                lines |= {(path, n) for n in range(int(match[2]), int(match[3]) + 1)}
+        elif match := GAP.fullmatch(text):
+            lines -= {(path, n) for n in range(int(match[1]), int(match[2]) + 1)}
+    return lines
+
+
+def mentions(answer: str, path: str) -> bool:
+    """Paths appear whole, or with their folder written once: `src/app/{a.py: ... | b.py: ...}`."""
+    if re.search(rf"(?m)(^|[ ;]){re.escape(path)}:", answer):
+        return True
+    folder, slash, name = path.rpartition("/")
+    groups = re.findall(rf"(?m)(?:^|[ ;]){re.escape(folder + slash)}\{{(.*?)\}}", answer)
+    return any(re.search(rf"(^|\| ){re.escape(name)}: ", group) for group in groups)
+
+
+def edited_lines(repo: Path, commit: str) -> list[tuple[str, int, int]]:
+    """(path, first, last) of every hunk, in the line numbers before the commit."""
+    edits: list[tuple[str, int, int]] = []
+    path = ""
+    for line in git(repo, "diff", "-U0", "--diff-filter=M", f"{commit}^", commit).splitlines():
+        if line.startswith("--- a/"):
+            path = line[6:]
+        elif (match := HUNK.match(line)) and language_of(path):
+            first, count = int(match[1]), int(match[2] or 1)
+            edits.append((path, first, first + max(count, 1) - 1))
+    return edits
 
 
 def run_share(tree: Path, share: list[Case]) -> list[Outcome]:
@@ -112,13 +163,14 @@ def main() -> None:
         ProcessPoolExecutor(options.jobs) as pool,
     ):
         outcomes = [outcome for part in pool.map(run_share, trees, shares) for outcome in part]
-    print(f"cases            {len(outcomes)}")
-    print(f"hit in bodies    {mean(o.any_body for o in outcomes):.1%}")
-    print(f"hit anywhere     {mean(o.any_listed for o in outcomes):.1%}")
-    print(f"file recall      {mean(o.recall for o in outcomes):.1%}")
-    print(f"answer chars     median {median(o.answer_chars for o in outcomes):.0f}")
-    print(f"touched files    median {median(o.gold_chars for o in outcomes):.0f} chars")
-    print(f"seconds          median {median(o.seconds for o in outcomes):.2f}")
+    edits = [o.edits_shown for o in outcomes if o.edits_shown is not None]
+    print(f"cases                       {len(outcomes)}")
+    print(f"shows code of a changed file {fmean(o.file_shown for o in outcomes):.1%}")
+    print(f"changed files named         {fmean(o.recall for o in outcomes):.1%}")
+    print(f"edited places shown         {fmean(edits):.1%}")
+    print(f"answer, median chars        {median(o.answer_chars for o in outcomes):.0f}")
+    print(f"changed files, median chars {median(o.touched_chars for o in outcomes):.0f}")
+    print(f"update and answer, median s {median(o.seconds for o in outcomes):.2f}")
 
 
 if __name__ == "__main__":

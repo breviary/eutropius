@@ -4,7 +4,7 @@
 
 <p align="center">
 One call. The right code, its exact lines, and everyone who uses it.<br>
-Answers <strong>9x smaller</strong> than the files they replace. 100% local. Never stale.
+Answers <strong>8x to 28x smaller</strong> than the files they replace. 100% local. Never stale.
 </p>
 
 ---
@@ -30,11 +30,11 @@ That is all. No server, no Docker, no API key, no configuration. Works with any 
 ```text
 > explore("Snapshot.aliases_of")
 
-## src/eutropius/store.py::Snapshot.aliases_of L422-424 (method)
+## src/eutropius/store.py::Snapshot.aliases_of L601-603 (method)
 def aliases_of(self, name: str) -> set[str]:
         rows = self.db.execute("SELECT DISTINCT alias FROM imports WHERE name = ?", (name,))
         return {row[0] for row in rows}
-used by: src/eutropius/resolve.py: Resolver.callers L69, Resolver._default_names L106
+used by: src/eutropius/resolve.py: Resolver.callers L71, Resolver._default_names L109
 ```
 
 Source, line range and callers in a single answer. Ask by name, by path, or in plain words.
@@ -54,36 +54,42 @@ Source, line range and callers in a single answer. Ask by name, by path, or in p
 
 ## Numbers
 
-| | Project A (TypeScript) | Project B (Python) |
-|---|---:|---:|
-| Median answer | 4,384 chars | 10,350 chars |
-| Files the change really touched | 41,220 chars | 93,106 chars |
-| **Smaller by** | **9.4x** | **9.0x** |
-| Answer names a file that had to change | 94% | 99% |
-| Answer already contains code from such a file | 63% | 63% |
+Real commits from public projects. The question is nothing but the commit subject, asked against
+the code as it was before the commit.
 
-**244 of 245** relations stated as fact in a random sample of Python calls agree with
-[jedi](https://github.com/davidhalter/jedi), an independent analyser.
+| | [click](https://github.com/pallets/click) | [httpx](https://github.com/encode/httpx) | [hono](https://github.com/honojs/hono) | [zustand](https://github.com/pmndrs/zustand) |
+|---|---:|---:|---:|---:|
+| Median answer | 5,857 chars | 2,458 chars | 3,874 chars | 1,548 chars |
+| Files the commit changed | 168,242 chars | 42,348 chars | 32,724 chars | 21,187 chars |
+| **Smaller by** | **28x** | **17x** | **8x** | **13x** |
+| Answer contains code from a changed file | 82% | 56% | 72% | 64% |
+| Changed files that the answer names | 78% | 68% | 77% | 63% |
 
-<sub>80 real commits per project. The question is the commit subject, asked against the code as it
-was before the commit. These measure single answers, not the tokens of whole agent sessions.
-Both projects are private; the scripts are in <a href="bench">bench</a>, so run them on yours.</sub>
+In random samples of 500 calls each from click and httpx, **468 of 470** relations stated as fact
+agree with [jedi](https://github.com/davidhalter/jedi), an independent analyser. For the other two,
+jedi finds no definition inside the project.
+
+<sub>50 commits per project. These measure single answers, not the tokens of whole agent sessions.
+The scripts are in <a href="bench">bench</a>, so run them on your own code.</sub>
 
 ## How it works
 
-1. **Facts per file.** tree-sitter extracts symbols, references, imports and declared types. An
+1. **Facts per file.** tree-sitter extracts symbols, references, imports and types. An
    edit replaces the facts of that file and nothing else.
 2. **Relations on demand.** References are resolved while answering. There are no stored edges, so
    there are no stale ones.
 3. **Coverage, not ranking.** Every word is weighed by how much it tells apart in *your* project.
    Symbols are added while they explain something the answer does not explain yet.
+4. **History is evidence.** Commit messages describe code in words the code itself lacks, and files
+   that change together belong together. Both help to find the right place.
 
 ## Good to know
 
 Early release. Python, JavaScript and TypeScript, on Windows, macOS and Linux, with Python 3.11
 or newer and git.
 
-- Return types are not inferred: `make().run()` is a `maybe`.
+- Declared return types are followed, undeclared ones are not inferred. `make().run()` in one
+  expression is a `maybe`.
 - Reflection, dependency injection and other dynamic calls are invisible.
 - Questions match words, not meaning. Include identifiers the code is likely to contain.
 

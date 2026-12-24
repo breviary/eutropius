@@ -7,6 +7,8 @@ answer can never combine new source with old relations.
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 import re
 import sqlite3
@@ -14,24 +16,27 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Iterator
+import zlib
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path
 
+from . import history
 from .extract import language_of
 from .model import (
     BindingFact,
     File,
     ImportFact,
     Language,
+    Package,
     Ref,
     RefKind,
     Symbol,
     SymbolKind,
 )
-from .prepare import Content, Job, Prepared, prepare_all
+from .prepare import Content, Job, Prepared, prepare_all, words
 
 SCHEMA = """
 CREATE TABLE files (
@@ -42,7 +47,11 @@ CREATE TABLE files (
 CREATE TABLE symbols (
     id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
     parent_id INTEGER, kind TEXT NOT NULL, name TEXT NOT NULL, qualname TEXT NOT NULL,
-    start_line INTEGER, end_line INTEGER, start_byte INTEGER, end_byte INTEGER, signature TEXT
+    start_line INTEGER, end_line INTEGER, start_byte INTEGER, end_byte INTEGER, signature TEXT,
+    visible_from INTEGER, visible_to INTEGER
+);
+CREATE TABLE packages (
+    path TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, name TEXT, dependencies TEXT
 );
 CREATE INDEX symbols_name ON symbols(name);
 CREATE INDEX symbols_place ON symbols(file_id, name, parent_id);
@@ -62,12 +71,27 @@ CREATE INDEX imports_file ON imports(file_id, alias);
 CREATE INDEX imports_name ON imports(name);
 CREATE TABLE bindings (
     file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
-    symbol_id INTEGER, variable TEXT NOT NULL, types TEXT NOT NULL
+    symbol_id INTEGER, variable TEXT NOT NULL, types TEXT NOT NULL,
+    visible_from INTEGER, visible_to INTEGER
 );
 CREATE INDEX bindings_file ON bindings(file_id, variable);
-CREATE VIRTUAL TABLE symbol_names USING fts5(words, content='', contentless_delete=1);
-CREATE VIRTUAL TABLE symbol_texts USING fts5(words, content='', contentless_delete=1);
-CREATE VIRTUAL TABLE file_texts USING fts5(words, content='', contentless_delete=1);
+CREATE VIRTUAL TABLE symbol_names USING fts5(
+    words, content='', contentless_delete=1, tokenize='porter unicode61'
+);
+CREATE VIRTUAL TABLE symbol_texts USING fts5(
+    words, content='', contentless_delete=1, tokenize='porter unicode61'
+);
+CREATE VIRTUAL TABLE file_texts USING fts5(
+    words, content='', contentless_delete=1, tokenize='porter unicode61'
+);
+CREATE TABLE history (head TEXT NOT NULL);
+CREATE TABLE commits (id INTEGER PRIMARY KEY, words INTEGER NOT NULL, files INTEGER NOT NULL);
+CREATE TABLE commit_files (path TEXT NOT NULL, commit_id INTEGER NOT NULL);
+CREATE INDEX commit_files_path ON commit_files(path, commit_id);
+CREATE INDEX commit_files_commit ON commit_files(commit_id, path);
+CREATE VIRTUAL TABLE commit_texts USING fts5(
+    words, content='', contentless_delete=1, tokenize='porter unicode61'
+);
 """
 
 TABLES = re.findall(r"CREATE (?:VIRTUAL )?TABLE (\w+)", SCHEMA)[::-1]
@@ -78,11 +102,17 @@ SYMBOL_COLUMNS = """
     s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language
 """
 
+MANIFESTS = frozenset({"package.json", "deno.json"})
+LISTING = ("ls-files", "-z", "--cached", "--others", "--exclude-standard")
+
 LOCK_PATIENCE_SECONDS = 60
 """Long enough for another session to write a first index of a large project."""
 
 MINIMUM_SQLITE = (3, 43, 0)
 """First release with `contentless_delete`."""
+
+BM25_K1, BM25_B = 1.2, 0.75
+"""The values built into SQLite's bm25(), so that all evidence is on one scale."""
 
 RACY_WINDOW_NS = 2_000_000_000
 """FAT stores mtimes in 2 s steps, the coarsest in use. A file indexed this soon after its
@@ -195,23 +225,104 @@ class Store:
         digest already stored and skips it.
         """
         started = time.perf_counter()
-        present = {path: language for path in self._list_files() if (language := language_of(path))}
+        head = history.ask_head(self.root)
+        listing = self._ask_files()
+        # Both git processes answer while the files already known are being looked at.
         known = self._known()
-        jobs: list[Job] = []
+        stats = {path: self._stat(path) for path in known}
+        listed = self._read_files(listing)
+        self._sync_packages([p for p in listed if p.rpartition("/")[2] in MANIFESTS])
+        present = {
+            path: language
+            for path in listed
+            if (language := language_of(path)) and self._remembered(stats, path)
+        }
         gone = known.keys() - present.keys()
-        for path, language in present.items():
-            row = known.get(path)
-            try:
-                stat = (self.root / path).stat()
-            except OSError:
-                gone |= {path} & known.keys()
-                continue
-            if row is None or not row.is_current(stat):
-                digest = row.digest if row else None
-                jobs.append(Job(self.root, path, language, stat.st_size, digest))
+        jobs = [
+            Job(self.root, path, language, stat.st_size, row.digest if row else None)
+            for path, language in present.items()
+            if (stat := stats[path]) and not ((row := known.get(path)) and row.is_current(stat))
+        ]
         prepared = [item for item in prepare_all(jobs) if item]
         changed = self._write(prepared, gone) if prepared or gone else 0
+        self._sync_history(history.read_head(head))
         return SyncReport(len(present), changed, len(gone), time.perf_counter() - started)
+
+    def _sync_packages(self, paths: list[str]) -> None:
+        found = {path: stat for path in paths if (stat := self._stat(path))}
+        rows = self.db.execute("SELECT path, size, mtime_ns FROM packages").fetchall()
+        if {row[0]: row[1:] for row in rows} == {
+            path: (stat.st_size, stat.st_mtime_ns) for path, stat in found.items()
+        }:
+            return
+        packages: list[tuple[object, ...]] = []
+        for path, stat in found.items():
+            try:
+                content = json.loads((self.root / path).read_bytes())
+            except (OSError, ValueError):
+                content = {}
+            content = content if isinstance(content, dict) else {}
+            installed = [
+                name
+                for field, names in content.items()
+                if field.lower().endswith("dependencies") and isinstance(names, dict)
+                for name in names
+            ]
+            # An import map mixes own folders with packages; only the latter have a scheme.
+            mapped = content.get("imports")
+            if isinstance(mapped, dict):
+                installed += [n for n, to in mapped.items() if isinstance(to, str) and ":" in to]
+            name = str(content.get("name") or "")
+            packages.append((path, stat.st_size, stat.st_mtime_ns, name, " ".join(installed)))
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            self.db.execute("DELETE FROM packages")
+            self.db.executemany("INSERT INTO packages VALUES (?,?,?,?,?)", packages)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def _sync_history(self, new: str | None) -> None:
+        """Append new commits. Start over when the branch no longer contains the old ones."""
+        row = self.db.execute("SELECT head FROM history").fetchone()
+        old = row[0] if row else None
+        if new == old:
+            return
+        extends = bool(old and new and history.follows(self.root, old, new))
+        # History supports the code, so it may not outgrow it.
+        limit = self.db.execute("SELECT coalesce(sum(size), 0) FROM files").fetchone()[0]
+        revisions = [f"{old}..{new}"] if extends else [new] if new else []
+        found = list(history.commits(self.root, revisions, limit)) if revisions else []
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute("SELECT head FROM history").fetchone()
+            if (row[0] if row else None) == old:  # otherwise another session was faster
+                self._write_history(found, new, keep=extends)
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+
+    def _write_history(self, found: list[history.Commit], new: str | None, *, keep: bool) -> None:
+        if not keep:
+            for table in ("commits", "commit_files", "commit_texts"):
+                self.db.execute(f"DELETE FROM {table}")
+        first = self.db.execute("SELECT coalesce(max(id), 0) + 1 FROM commits").fetchone()[0]
+        for commit_id, commit in enumerate(found, first):
+            terms = words(commit.subject)
+            self.db.execute(
+                "INSERT INTO commits VALUES (?,?,?)", (commit_id, len(terms), len(commit.paths))
+            )
+            self.db.execute(
+                "INSERT INTO commit_texts (rowid, words) VALUES (?,?)", (commit_id, " ".join(terms))
+            )
+            self.db.executemany(
+                "INSERT INTO commit_files VALUES (?,?)", [(p, commit_id) for p in commit.paths]
+            )
+        self.db.execute("DELETE FROM history")
+        if new:
+            self.db.execute("INSERT INTO history VALUES (?)", (new,))
 
     def _known(self) -> dict[str, KnownFile]:
         rows = self.db.execute("SELECT path, id, size, mtime_ns, indexed_ns, digest FROM files")
@@ -242,19 +353,40 @@ class Store:
             raise
         return changed
 
-    def _list_files(self) -> list[str]:
+    def _stat(self, path: str) -> os.stat_result | None:
+        try:
+            return os.stat(f"{self.root}{os.sep}{path}")
+        except OSError:
+            return None
+
+    def _remembered(
+        self, stats: dict[str, os.stat_result | None], path: str
+    ) -> os.stat_result | None:
+        if path not in stats:
+            stats[path] = self._stat(path)
+        return stats[path]
+
+    def _ask_files(self) -> subprocess.Popen[bytes]:
+        return subprocess.Popen(
+            ["git", "-C", str(self.root), *LISTING],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    def _read_files(self, listing: subprocess.Popen[bytes]) -> list[str]:
         """Git decides what belongs to the project, also in folders that are not repositories."""
-        listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
-        plain = subprocess.run(["git", "-C", str(self.root), *listing], capture_output=True)
-        if plain.returncode != 0:
-            empty = self._empty_repository()
-            plain = subprocess.run(
-                ["git", f"--git-dir={empty}", f"--work-tree={self.root}", *listing],
+        output = listing.communicate()[0]
+        if listing.returncode != 0:
+            output = subprocess.run(
+                [
+                    "git", f"--git-dir={self._empty_repository()}", f"--work-tree={self.root}",
+                    *LISTING,
+                ],
                 capture_output=True,
                 cwd=self.root,
                 check=True,
-            )
-        return list(dict.fromkeys(p for p in plain.stdout.decode("utf-8", "replace").split("\0") if p))
+            ).stdout
+        return list(dict.fromkeys(p for p in output.decode("utf-8", "replace").split("\0") if p))
 
     def _empty_repository(self) -> Path:
         """Lets git apply ignore rules in a plain folder. Renamed into place when complete,
@@ -287,7 +419,7 @@ class Store:
             " VALUES (?,?,?,?,?,?,?)",
             (
                 item.path, item.language, item.size, item.mtime_ns, item.read_ns, item.digest,
-                content.source,
+                content.packed_source,
             ),
         ).lastrowid
         first = self.db.execute("SELECT coalesce(max(id), 0) + 1 FROM symbols").fetchone()[0]
@@ -296,11 +428,12 @@ class Store:
             return first + index if index is not None else None
 
         self.db.executemany(
-            "INSERT INTO symbols VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO symbols VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [
                 (
                     first + index, file_id, row_id(s.parent), s.kind, s.name, s.qualname,
                     s.start_line, s.end_line, s.start_byte, s.end_byte, s.signature,
+                    *(s.visible or (None, None)),
                 )
                 for index, s in enumerate(facts.symbols)
             ],
@@ -324,8 +457,14 @@ class Store:
             [(file_id, i.alias, i.module, i.name) for i in facts.imports],
         )
         self.db.executemany(
-            "INSERT INTO bindings VALUES (?,?,?,?)",
-            [(file_id, row_id(b.scope), b.variable, " ".join(b.types)) for b in facts.bindings],
+            "INSERT INTO bindings VALUES (?,?,?,?,?,?)",
+            [
+                (
+                    file_id, row_id(b.scope), b.variable, " ".join(b.types),
+                    *(b.visible or (None, None)),
+                )
+                for b in facts.bindings
+            ],
         )
 
     # -- reading -----------------------------------------------------------
@@ -353,11 +492,12 @@ class Snapshot:
         self.imports = cache(self.imports)
         self.bindings = cache(self.bindings)
         self.bases = cache(self.bases)
+        self._file_source = cache(self._file_source)
         self.aliases_of = cache(self.aliases_of)
 
     @cached_property
     def files(self) -> dict[str, File]:
-        rows = self.db.execute("SELECT id, path, language FROM files")
+        rows = self.db.execute("SELECT id, path, language FROM files ORDER BY path")
         return {path: File(id_, path, Language(language)) for id_, path, language in rows}
 
     def _symbols(self, condition: str, *values: object) -> list[Symbol]:
@@ -378,18 +518,38 @@ class Snapshot:
     def symbol(self, symbol_id: int) -> Symbol:
         return self._symbols("s.id = ?", symbol_id)[0]
 
-    def file_ids(self, symbol_ids: Iterable[int]) -> dict[int, int]:
-        wanted = set(symbol_ids)
-        rows = self.db.execute("SELECT id, file_id FROM symbols")
-        return {symbol_id: file_id for symbol_id, file_id in rows if symbol_id in wanted}
+    def homes(self) -> dict[int, tuple[int, int]]:
+        """Symbol id -> (position in the project, file id).
+
+        Ids depend on the order in which files were indexed. Positions do not, so ties
+        broken by position give the same answer on every machine.
+        """
+        rows = self.db.execute(
+            "SELECT s.id, s.file_id FROM symbols s JOIN files f ON f.id = s.file_id"
+            " ORDER BY f.path, s.start_byte, s.end_byte DESC"
+        )
+        return {symbol_id: (place, file_id) for place, (symbol_id, file_id) in enumerate(rows)}
 
     def symbols_named(self, name: str) -> list[Symbol]:
         return self._symbols("s.name = ?", name)
 
-    def symbols_in(self, file: File, name: str, parent: int | None) -> list[Symbol]:
+    def symbols_in(
+        self, file: File, name: str, parent: int | None, line: int | None = None
+    ) -> list[Symbol]:
+        """Those visible from `line`, innermost last. Without a line: from anywhere."""
         return self._symbols(
-            "s.file_id = ? AND s.name = ? AND s.parent_id IS ?", file.id, name, parent
+            "s.file_id = ? AND s.name = ? AND s.parent_id IS ?"
+            " AND (s.visible_from IS NULL OR ? BETWEEN s.visible_from AND s.visible_to)",
+            file.id, name, parent, line,
         )
+
+    @cached_property
+    def packages(self) -> list[Package]:
+        rows = self.db.execute("SELECT path, name, dependencies FROM packages ORDER BY path")
+        return [
+            Package(path.rpartition("/")[0], name, frozenset(dependencies.split()))
+            for path, name, dependencies in rows
+        ]
 
     def top_level(self, file: File) -> list[Symbol]:
         return self._symbols("s.file_id = ? AND s.parent_id IS NULL", file.id)
@@ -398,11 +558,12 @@ class Snapshot:
         return self._symbols("s.parent_id = ?", symbol.id)
 
     def source(self, symbol: Symbol) -> str:
-        row = self.db.execute(
-            "SELECT substr(source, ?, ?) FROM files WHERE id = ?",
-            (symbol.start_byte + 1, symbol.end_byte - symbol.start_byte, symbol.file.id),
-        ).fetchone()
-        return row[0].decode("utf-8", "replace")
+        source = self._file_source(symbol.file.id)
+        return source[symbol.start_byte : symbol.end_byte].decode("utf-8", "replace")
+
+    def _file_source(self, file_id: int) -> bytes:
+        row = self.db.execute("SELECT source FROM files WHERE id = ?", (file_id,)).fetchone()
+        return zlib.decompress(row[0])
 
     def _refs(self, condition: str, *values: object) -> list[Ref]:
         rows = self.db.execute(
@@ -443,10 +604,16 @@ class Snapshot:
 
     def bindings(self, file: File, variable: str) -> list[BindingFact]:
         rows = self.db.execute(
-            "SELECT symbol_id, variable, types FROM bindings WHERE file_id = ? AND variable = ?",
+            "SELECT symbol_id, variable, types, visible_from, visible_to FROM bindings"
+            " WHERE file_id = ? AND variable = ?",
             (file.id, variable),
         )
-        return [BindingFact(row[0], row[1], tuple(row[2].split())) for row in rows]
+        return [
+            BindingFact(
+                scope, name, tuple(types.split()), None if first is None else (first, last)
+            )
+            for scope, name, types, first, last in rows
+        ]
 
     def scores(self, table: str, term: str) -> dict[int, float]:
         """BM25 of one term for every row that contains it.
@@ -458,6 +625,53 @@ class Snapshot:
             f"SELECT rowid, -rank FROM {table} WHERE {table} MATCH ?", (f'"{term}"',)
         ).fetchall()
         return dict(rows) if len(rows) * 2 <= self._size(table) else {}
+
+    @cached_property
+    def _subject_lengths(self) -> dict[int, int]:
+        """File id -> words in the subjects of all commits that touched it."""
+        rows = self.db.execute(
+            "SELECT f.id, sum(c.words) FROM files f JOIN commit_files t ON t.path = f.path"
+            " JOIN commits c ON c.id = t.commit_id GROUP BY f.id"
+        )
+        return dict(rows.fetchall())
+
+    def history_scores(self, term: str) -> dict[int, float]:
+        """BM25 of one term, where a file's text is the subjects of its commits."""
+        lengths = self._subject_lengths
+        counts = dict(
+            self.db.execute(
+                "SELECT f.id, count(*) FROM commit_texts x JOIN commit_files t"
+                " ON t.commit_id = x.rowid JOIN files f ON f.path = t.path"
+                " WHERE x.commit_texts MATCH ? GROUP BY f.id",
+                (f'"{term}"',),
+            ).fetchall()
+        )
+        if not counts or len(counts) * 2 > self._size("file_texts"):
+            return {}
+        rarity = math.log((len(lengths) - len(counts) + 0.5) / (len(counts) + 0.5) + 1)
+        average = sum(lengths.values()) / len(lengths)
+        return {
+            file_id: rarity
+            * count
+            * (BM25_K1 + 1)
+            / (count + BM25_K1 * (1 - BM25_B + BM25_B * lengths[file_id] / average))
+            for file_id, count in counts.items()
+        }
+
+    def changed_with(self, file_id: int) -> dict[int, float]:
+        """Share of this file's commits that also changed the other file.
+
+        A commit that touches many files says little about each pair, so it is split.
+        """
+        rows = self.db.execute(
+            "SELECT other.id, sum(1.0 / (c.files - 1)) / (SELECT count(*) FROM commit_files"
+            " WHERE path = f.path) FROM files f JOIN commit_files a ON a.path = f.path"
+            " JOIN commits c ON c.id = a.commit_id AND c.files > 1"
+            " JOIN commit_files b ON b.commit_id = a.commit_id AND b.path <> a.path"
+            " JOIN files other ON other.path = b.path WHERE f.id = ? GROUP BY other.id",
+            (file_id,),
+        )
+        return dict(rows.fetchall())
 
     def _size(self, table: str) -> int:
         if table not in self._sizes:

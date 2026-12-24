@@ -89,6 +89,47 @@ def test_call_through_declared_type_alias_and_package(store: Store) -> None:
     assert "maybe used by (name match only): app/service.py: run L15" in answer
 
 
+def test_types_from_calls_with_and_return_annotations(store: Store, project: Path) -> None:
+    (project / "app/flow.py").write_text(
+        "import app\nfrom app import db\n"
+        "def make() -> 'app.Database': ...\n"
+        "def one():\n    x = db.Database()\n    x.fetch('1')\n"
+        "def two():\n    with app.Database() as x:\n        x.fetch('2')\n"
+        "async def three():\n    x = await make()\n    x.fetch('3')\n"
+        "def four():\n    import app.db\n    app.Database().fetch('5')\n    app.Database\n"
+        "def loop():\n    x = loop()\n    x.fetch('4')\n",
+        encoding="utf-8",
+    )
+    answer = ask(store, "Database.fetch")
+    certain, _, maybe = answer.partition("maybe used by")
+    assert all(name in certain for name in ("one L6", "two L9", "three L12"))
+    assert "loop L19" in maybe
+
+
+def test_script_blocks_shapes_and_packages(store: Store, project: Path) -> None:
+    files = {
+        "package.json": '{"name": "kit"}',
+        "src/cat.ts": "export class Cat {\n  speak() {}\n}\n",
+        "src/dog.ts": "export class Dog {\n  speak() {}\n}\n",
+        "plugin/package.json": '{"name": "plugin"}',
+        "plugin/cat.ts": "export class Cat {\n  speak() {}\n}\n",
+        "src/use.ts": (
+            "import { Cat } from 'kit/cat'\nimport { Dog } from './dog'\n"
+            "group(() => {\n  const pet = new Cat()\n  pet.speak()\n})\n"
+            "group(() => {\n  const pet = new Dog()\n  pet!.speak()\n})\n"
+            "let line: { speak: () => void } | null\n"
+            "function other() {\n  line!.speak()\n}\n"
+        ),
+    }
+    for path, content in files.items():
+        (project / path).parent.mkdir(exist_ok=True)
+        (project / path).write_text(content, encoding="utf-8")
+    cat, dog = ask(store, "src/cat.ts::Cat.speak"), ask(store, "src/dog.ts::Dog.speak")
+    assert "used by: src/use.ts: (module) L5\n" in cat + "\n"
+    assert "used by: src/use.ts: (module) L9\n" in dog + "\n"
+    assert "maybe" not in cat + dog
+
+
 def test_inherited_member_and_star_import(store: Store) -> None:
     assert "used by: app/service.py: Service.load L11" in ask(store, "Base.close")
     assert "used by: app/service.py: Service.load L12" in ask(store, "shout")
@@ -116,6 +157,30 @@ def test_question_costs_less_than_reading(store: Store, project: Path) -> None:
     answer = ask(store, "where is a value fetched by key")
     assert "app/db.py::Database.fetch" in answer
     assert len(answer) < sum((project / name).stat().st_size for name in PROJECT)
+
+
+def test_answer_does_not_depend_on_indexing_order(store: Store, project: Path) -> None:
+    for name in ("zeta", "alpha", "mid"):
+        (project / f"app/{name}.py").write_text(f"def parse_{name}():\n    return 'token'\n")
+        store.sync()
+    grown = ask(store, "parse token")
+    store.path = store.path.with_name("fresh.db")
+    store.close()
+    store.db = store._open()
+    assert ask(store, "parse token") == grown
+
+
+def test_history_finds_code_that_lacks_the_words(store: Store, project: Path) -> None:
+    def git(*arguments: str) -> None:
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run(["git", "-C", str(project), *identity, *arguments], check=True)
+
+    git("init", "-q")
+    git("add", "app/db.py")
+    git("commit", "-q", "-m", "Repair teleportation of penguins")
+    git("add", ".")
+    git("commit", "-q", "-m", "Everything else")
+    assert ask(store, "fetch teleportation").startswith("## app/db.py::Database.fetch")
 
 
 def test_sessions_indexing_at_once_agree(project: Path) -> None:

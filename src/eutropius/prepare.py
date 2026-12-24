@@ -10,9 +10,11 @@ import hashlib
 import os
 import re
 import time
+import zlib
 from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 from .extract import extract
@@ -24,13 +26,14 @@ _SUBWORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+|[^\W\d_a-zA-Z]+")
 
 def words(value: str) -> list[str]:
     """Whole identifiers plus their camelCase and snake_case parts."""
-    found: list[str] = []
-    for word in _WORD.findall(value):
-        found.append(word.lower())
-        parts = _SUBWORD.findall(word)
-        if len(parts) > 1:
-            found.extend(part.lower() for part in parts)
-    return found
+    return [part for word in _WORD.findall(value) for part in _parts(word)]
+
+
+@cache
+def _parts(word: str) -> tuple[str, ...]:
+    """Cached, because source code repeats its vocabulary all the time."""
+    parts = _SUBWORD.findall(word)
+    return (word.lower(), *(part.lower() for part in parts)) if len(parts) > 1 else (word.lower(),)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,7 +47,7 @@ class Job:
 
 @dataclass(frozen=True, slots=True)
 class Content:
-    source: bytes
+    packed_source: bytes
     facts: FileFacts
     file_words: str
     name_words: list[str]
@@ -92,7 +95,7 @@ def _content(job: Job, source: bytes) -> Content:
             cursor = max(cursor, end)
         texts.append(_joined(own + source[cursor : symbol.end_byte]))
     return Content(
-        source,
+        zlib.compress(source),
         facts,
         " ".join(words(job.path)) + " " + _joined(source),
         [" ".join(words(f"{job.path} {symbol.qualname}")) for symbol in facts.symbols],

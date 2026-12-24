@@ -6,14 +6,16 @@ can keep a stale edge.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, cached_property
 from pathlib import PurePosixPath
 
 from .extract import SUFFIXES, PythonExtractor, ScriptExtractor
 from .model import (
     DEFAULT_EXPORT,
+    RETURN,
     STAR,
     Confidence,
     File,
@@ -52,7 +54,7 @@ class Resolver:
     def __init__(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
         self._symbols: dict[int, Symbol] = {}
-        self._resolved: dict[tuple[int, int | None, str | None, str], Resolution] = {}
+        self._resolved: dict[tuple[int, int | None, str | None, str, int], Resolution] = {}
         self._users: dict[str, dict[int, list[tuple[Ref, Resolution]]]] = {}
         self.module = cache(self.module)
         self._by_stem: dict[str, list[File]] = {}
@@ -66,7 +68,8 @@ class Resolver:
     def callers(self, symbol: Symbol) -> list[Link]:
         """Uses of `symbol` anywhere in the project, itself excluded."""
         links: list[Link] = []
-        for name in {symbol.name} | self.snapshot.aliases_of(symbol.name) | self._default_names(symbol):
+        names = {symbol.name} | self.snapshot.aliases_of(symbol.name) | self._default_names(symbol)
+        for name in sorted(names):
             for ref, resolution in self._users_by_target(name).get(symbol.id, ()):
                 if ref.symbol_id == symbol.id:
                     continue
@@ -114,26 +117,30 @@ class Resolver:
     # -- references --------------------------------------------------------
 
     def resolve(self, ref: Ref) -> Resolution:
-        """The same expression in the same scope always means the same thing."""
-        key = (ref.file.id, ref.symbol_id, ref.receiver, ref.name)
+        """The same expression in the same place always means the same thing."""
+        key = (ref.file.id, ref.symbol_id, ref.receiver, ref.name, ref.line)
         if key not in self._resolved:
             self._resolved[key] = self._resolve(ref)
         return self._resolved[key]
 
     def _resolve(self, ref: Ref) -> Resolution:
         if ref.receiver is None:
-            return self._certain(self._name(ref.file, ref.symbol_id, ref.name))
+            return self._certain(self._name(ref.file, ref.symbol_id, ref.name, ref.line))
         if ref.receiver == "super":
             owner = self._enclosing_class(ref.symbol_id)
             return self._certain(self._inherited(owner, ref.name, {owner.id}) if owner else None)
         if ref.receiver in _self_receivers(ref.file.language):
             owner = self._enclosing_class(ref.symbol_id)
-            return self._certain(self._member(owner, ref.name) if owner else None)
+            member = self._member(owner, ref.name) if owner else None
+            if member or not owner or not self.snapshot.bases(owner):
+                return self._certain(member)
         if ref.receiver:
-            known, owners = self._receiver(ref)
+            known, owners = self._owners(ref.file, ref.symbol_id, ref.receiver, ref.line, frozenset())
             if known:
-                found = (self._attribute(owner, ref.name) for owner in owners)
-                return self._certain(next((f for f in found if f), None))
+                found = next((f for o in owners if (f := self._attribute(o, ref.name))), None)
+                if found or not owners:
+                    return self._certain(found)
+                # Ours, but the member is out of sight: say `maybe` rather than nothing.
         methods = tuple(
             s for s in self.snapshot.symbols_named(ref.name) if s.kind is SymbolKind.METHOD
         )
@@ -145,46 +152,117 @@ class Resolver:
             return Resolution((entity,), Confidence.RESOLVED)
         return NOTHING
 
-    def _receiver(self, ref: Ref) -> tuple[bool, list[Entity]]:
-        """(is the receiver understood, what it is inside this project)."""
-        assert ref.receiver
-        for symbol_id in self._scopes(ref.symbol_id):
-            types = [
-                name
-                for binding in self.snapshot.bindings(ref.file, ref.receiver)
-                if binding.scope == symbol_id
-                for name in binding.types
-            ]
-            if types:
-                owners = [self._name(ref.file, ref.symbol_id, name) for name in types]
-                classes = [o for o in owners if isinstance(o, Symbol) and _has_members(o)]
-                # `x = make()` binds x to a function: its return type stays unknown.
-                opaque = any(isinstance(o, Symbol) and not _has_members(o) for o in owners)
-                return bool(classes) or not opaque, list(classes)
-        head, *rest = ref.receiver.split(".")
-        imported = self.snapshot.imports(ref.file, ref.receiver)
-        if imported:
-            entity = self._imported(ref.file, imported[0], set())
-            return True, [entity] if entity else []
-        entity = self._name(ref.file, ref.symbol_id, head)
-        if entity is None:
-            return bool(self.snapshot.imports(ref.file, head)), []
-        for part in rest:
-            entity = self._attribute(entity, part)
-            if entity is None:
-                return False, []
-        if isinstance(entity, Symbol) and not _has_members(entity):
+    def _owners(
+        self,
+        file: File,
+        scope: int | None,
+        expression: str,
+        line: int | None,
+        seen: frozenset[tuple[int, str]],
+    ) -> tuple[bool, list[Entity]]:
+        """What a dotted expression is, or is an instance of.
+
+        Returns whether it is understood, and the classes or module inside this project. A
+        library object is understood and has none.
+        """
+        key = (file.id, expression)
+        if key in seen:
             return False, []
-        return True, [entity]
+        seen |= {key}
+        for place in self._scopes(scope):
+            if types := self._types(file, place, expression, line):
+                return self._instances(file, scope, types, line, seen)
+        if imported := self.snapshot.imports(file, expression):
+            entity = self._imported(file, imported[0], set())
+            if entity is None:
+                return True, []
+            return (True, [entity]) if _has_members(entity) else (False, [])
+        head, _, last = expression.rpartition(".")
+        if not head:
+            entity = (
+                self._enclosing_class(scope)
+                if expression in _self_receivers(file.language)
+                else self._name(file, scope, expression, line)
+            )
+            return (True, [entity]) if entity and _has_members(entity) else (False, [])
+        understood, owners = self._owners(file, scope, head, line, seen)
+        if not owners:
+            return understood, []
+        for owner in owners:
+            if isinstance(owner, Symbol):
+                for me in _self_receivers(owner.file.language):
+                    if types := self._types(owner.file, owner.id, f"{me}.{last}"):
+                        return self._instances(owner.file, owner.id, types, owner.start_line, seen)
+            entity = self._attribute(owner, last)
+            if entity and _has_members(entity):
+                return True, [entity]
+        return False, []
+
+    def _types(
+        self, file: File, scope: int | None, variable: str, line: int | None = None
+    ) -> list[str]:
+        """Of the declarations visible from `line`, the innermost hides the others."""
+        known = [b for b in self.snapshot.bindings(file, variable) if b.scope == scope]
+        inner = [
+            (last - first, -first, binding.types)
+            for binding in known
+            if binding.visible and line is not None
+            for first, last in [binding.visible]
+            if first <= line <= last
+        ]
+        if inner:
+            closest = min(inner)[:2]
+            return [n for *place, types in inner if tuple(place) == closest for n in types]
+        return [name for binding in known if not binding.visible for name in binding.types]
+
+    def _instances(
+        self,
+        file: File,
+        scope: int | None,
+        types: list[str],
+        line: int | None,
+        seen: frozenset[tuple[int, str]],
+    ) -> tuple[bool, list[Entity]]:
+        """Classes among `types`, and classes that functions among them declare to return."""
+        found: list[Entity] = []
+        understood = True
+        for written in types:
+            head, _, last = written.rpartition(".")
+            if head:
+                known, owners = self._owners(file, scope, head, line, seen)
+                entity = next((e for o in owners if (e := self._attribute(o, last))), None)
+                known = known and not (owners and entity is None)
+            else:
+                known, entity = True, self._name(file, scope, written, line)
+            if isinstance(entity, Symbol) and not _has_members(entity):
+                returned = self._types(entity.file, entity.id, RETURN)
+                known, owners = (
+                    self._instances(
+                        entity.file,
+                        entity.parent_id,
+                        returned,
+                        entity.start_line,
+                        seen | {(entity.id, RETURN)},
+                    )
+                    if returned and (entity.id, RETURN) not in seen
+                    else (False, [])
+                )
+                found.extend(owners)
+            elif entity:
+                found.append(entity)
+            understood = understood and known
+        return bool(found) or understood, found
 
     # -- names -------------------------------------------------------------
 
-    def _name(self, file: File, symbol_id: int | None, name: str) -> Entity | None:
+    def _name(
+        self, file: File, symbol_id: int | None, name: str, line: int | None
+    ) -> Entity | None:
         """A bare name: enclosing functions, then the module, then its imports."""
         for scope in self._scopes(symbol_id):
             if scope is not None and self.symbol(scope).kind is SymbolKind.CLASS:
                 continue
-            if found := self.snapshot.symbols_in(file, name, scope):
+            if found := self.snapshot.symbols_in(file, name, scope, line):
                 return found[-1]
         return self._through_imports(file, name, set())
 
@@ -286,9 +364,43 @@ class Resolver:
                 elif part not in {".", ""}:
                     parts.append(part)
             return self._first_file(PurePosixPath(*parts), ("index",))
-        # Path aliases such as "@/lib/api" put one alias segment before a real path.
-        # A plain package name has no second segment and stays external.
-        return self._by_suffix(importer, written.split("/")[1:])
+        segments = written.split("/")
+        size = 2 if written.startswith("@") and segments[0] != "@" else 1
+        name, inner = "/".join(segments[:size]), segments[size:]
+        packages = self.snapshot.packages
+        if own := [package for package in packages if package.name == name]:
+            return self._package_file(own[0].folder, inner)
+        if ":" in name or any(name in package.dependencies for package in packages):
+            return None
+        # What is left is a path alias such as "@/lib/api": one segment before a real path.
+        return self._by_suffix(importer, segments[1:])
+
+    def _package_file(self, folder: str, inner: list[str]) -> File | None:
+        """The source behind `package/inner`. Manifests name build output, which is not here,
+        so this takes the shallowest file with that path inside the package."""
+        wanted = tuple(inner)
+        inside = (
+            file
+            for file, parts in self._package_files.get(folder, ())
+            if parts[len(parts) - len(wanted) :] == wanted
+            and (wanted or file.path.rpartition("/")[2].startswith("index."))
+        )
+        return min(inside, key=lambda f: (f.path.count("/"), len(f.path), f.path), default=None)
+
+    @cached_property
+    def _package_files(self) -> dict[str, list[tuple[File, tuple[str, ...]]]]:
+        """Script files by package. Packages nest: a file belongs to the innermost one."""
+        folders = {package.folder for package in self.snapshot.packages}
+        found: dict[str, list[tuple[File, tuple[str, ...]]]] = defaultdict(list)
+        for file in self.snapshot.files.values():
+            if file.language is Language.PYTHON:
+                continue
+            folder = file.path.rpartition("/")[0]
+            while folder and folder not in folders:
+                folder = folder.rpartition("/")[0]
+            if folder in folders:
+                found[folder].append((file, _module_parts(file)))
+        return found
 
     def _first_file(self, base: PurePosixPath, indexes: tuple[str, ...]) -> File | None:
         files = self.snapshot.files
@@ -319,8 +431,8 @@ class Resolver:
         return max(found, key=lambda f: (_shared(f, importer), -len(f.path)), default=None)
 
 
-def _has_members(symbol: Symbol) -> bool:
-    return symbol.kind in {SymbolKind.CLASS, SymbolKind.TYPE}
+def _has_members(entity: Entity) -> bool:
+    return isinstance(entity, File) or entity.kind.has_members
 
 
 def _self_receivers(language: Language) -> frozenset[str]:
