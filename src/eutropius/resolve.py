@@ -1,0 +1,347 @@
+"""Decide what a reference points at, while answering the query.
+
+Relations are never stored. A changed file only replaces its own facts, so no other file
+can keep a stale edge.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import cache
+from pathlib import PurePosixPath
+
+from .extract import SUFFIXES, PythonExtractor, ScriptExtractor
+from .model import (
+    DEFAULT_EXPORT,
+    STAR,
+    Confidence,
+    File,
+    ImportFact,
+    Language,
+    Ref,
+    Symbol,
+    SymbolKind,
+)
+from .store import Snapshot
+
+
+@dataclass(frozen=True, slots=True)
+class Link:
+    """One end of a relation. `alternatives` counts equally likely targets of a guess."""
+
+    symbol: Symbol | None
+    file: File
+    line: int
+    confidence: Confidence
+    alternatives: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Resolution:
+    targets: tuple[Symbol, ...]
+    confidence: Confidence
+
+
+NOTHING = Resolution((), Confidence.RESOLVED)
+
+Entity = Symbol | File
+
+
+class Resolver:
+    def __init__(self, snapshot: Snapshot) -> None:
+        self.snapshot = snapshot
+        self._symbols: dict[int, Symbol] = {}
+        self._resolved: dict[tuple[int, int | None, str | None, str], Resolution] = {}
+        self._users: dict[str, dict[int, list[tuple[Ref, Resolution]]]] = {}
+        self.module = cache(self.module)
+        self._by_stem: dict[str, list[File]] = {}
+        for file in snapshot.files.values():
+            path = PurePosixPath(file.path)
+            stem = path.parent.name if path.stem in {"__init__", "index"} else path.stem
+            self._by_stem.setdefault(stem, []).append(file)
+
+    # -- relations ---------------------------------------------------------
+
+    def callers(self, symbol: Symbol) -> list[Link]:
+        """Uses of `symbol` anywhere in the project, itself excluded."""
+        links: list[Link] = []
+        for name in {symbol.name} | self.snapshot.aliases_of(symbol.name) | self._default_names(symbol):
+            for ref, resolution in self._users_by_target(name).get(symbol.id, ()):
+                if ref.symbol_id == symbol.id:
+                    continue
+                user = self.symbol(ref.symbol_id) if ref.symbol_id is not None else None
+                links.append(
+                    Link(user, ref.file, ref.line, resolution.confidence, len(resolution.targets))
+                )
+        return links
+
+    def _users_by_target(self, name: str) -> dict[int, list[tuple[Ref, Resolution]]]:
+        """Resolves every use of a name once, however many symbols share that name."""
+        if name not in self._users:
+            users: dict[int, list[tuple[Ref, Resolution]]] = {}
+            for ref in self.snapshot.refs_named(name):
+                resolution = self.resolve(ref)
+                for target in resolution.targets:
+                    users.setdefault(target.id, []).append((ref, resolution))
+            self._users[name] = users
+        return self._users[name]
+
+    def callees(self, symbol: Symbol) -> list[Link]:
+        """Project symbols that `symbol` uses."""
+        links: dict[int, Link] = {}
+        for ref in self.snapshot.refs_within(symbol):
+            resolution = self.resolve(ref)
+            for target in resolution.targets:
+                if target.id != symbol.id and target.id not in links:
+                    links[target.id] = Link(
+                        target, target.file, target.start_line,
+                        resolution.confidence, len(resolution.targets),
+                    )
+        return list(links.values())
+
+    def _default_names(self, symbol: Symbol) -> set[str]:
+        exported = self.snapshot.imports(symbol.file, DEFAULT_EXPORT)
+        if any(fact.name == symbol.name for fact in exported):
+            return self.snapshot.aliases_of(DEFAULT_EXPORT) - {DEFAULT_EXPORT}
+        return set()
+
+    def symbol(self, symbol_id: int) -> Symbol:
+        if symbol_id not in self._symbols:
+            self._symbols[symbol_id] = self.snapshot.symbol(symbol_id)
+        return self._symbols[symbol_id]
+
+    # -- references --------------------------------------------------------
+
+    def resolve(self, ref: Ref) -> Resolution:
+        """The same expression in the same scope always means the same thing."""
+        key = (ref.file.id, ref.symbol_id, ref.receiver, ref.name)
+        if key not in self._resolved:
+            self._resolved[key] = self._resolve(ref)
+        return self._resolved[key]
+
+    def _resolve(self, ref: Ref) -> Resolution:
+        if ref.receiver is None:
+            return self._certain(self._name(ref.file, ref.symbol_id, ref.name))
+        if ref.receiver == "super":
+            owner = self._enclosing_class(ref.symbol_id)
+            return self._certain(self._inherited(owner, ref.name, {owner.id}) if owner else None)
+        if ref.receiver in _self_receivers(ref.file.language):
+            owner = self._enclosing_class(ref.symbol_id)
+            return self._certain(self._member(owner, ref.name) if owner else None)
+        if ref.receiver:
+            known, owners = self._receiver(ref)
+            if known:
+                found = (self._attribute(owner, ref.name) for owner in owners)
+                return self._certain(next((f for f in found if f), None))
+        methods = tuple(
+            s for s in self.snapshot.symbols_named(ref.name) if s.kind is SymbolKind.METHOD
+        )
+        return Resolution(methods, Confidence.GUESS)
+
+    @staticmethod
+    def _certain(entity: Entity | None) -> Resolution:
+        if isinstance(entity, Symbol):
+            return Resolution((entity,), Confidence.RESOLVED)
+        return NOTHING
+
+    def _receiver(self, ref: Ref) -> tuple[bool, list[Entity]]:
+        """(is the receiver understood, what it is inside this project)."""
+        assert ref.receiver
+        for symbol_id in self._scopes(ref.symbol_id):
+            types = [
+                name
+                for binding in self.snapshot.bindings(ref.file, ref.receiver)
+                if binding.scope == symbol_id
+                for name in binding.types
+            ]
+            if types:
+                owners = [self._name(ref.file, ref.symbol_id, name) for name in types]
+                classes = [o for o in owners if isinstance(o, Symbol) and _has_members(o)]
+                # `x = make()` binds x to a function: its return type stays unknown.
+                opaque = any(isinstance(o, Symbol) and not _has_members(o) for o in owners)
+                return bool(classes) or not opaque, list(classes)
+        head, *rest = ref.receiver.split(".")
+        imported = self.snapshot.imports(ref.file, ref.receiver)
+        if imported:
+            entity = self._imported(ref.file, imported[0], set())
+            return True, [entity] if entity else []
+        entity = self._name(ref.file, ref.symbol_id, head)
+        if entity is None:
+            return bool(self.snapshot.imports(ref.file, head)), []
+        for part in rest:
+            entity = self._attribute(entity, part)
+            if entity is None:
+                return False, []
+        if isinstance(entity, Symbol) and not _has_members(entity):
+            return False, []
+        return True, [entity]
+
+    # -- names -------------------------------------------------------------
+
+    def _name(self, file: File, symbol_id: int | None, name: str) -> Entity | None:
+        """A bare name: enclosing functions, then the module, then its imports."""
+        for scope in self._scopes(symbol_id):
+            if scope is not None and self.symbol(scope).kind is SymbolKind.CLASS:
+                continue
+            if found := self.snapshot.symbols_in(file, name, scope):
+                return found[-1]
+        return self._through_imports(file, name, set())
+
+    def _scopes(self, symbol_id: int | None) -> Iterator[int | None]:
+        while symbol_id is not None:
+            yield symbol_id
+            symbol_id = self.symbol(symbol_id).parent_id
+        yield None
+
+    def _enclosing_class(self, symbol_id: int | None) -> Symbol | None:
+        for scope in self._scopes(symbol_id):
+            if scope is not None and self.symbol(scope).kind is SymbolKind.CLASS:
+                return self.symbol(scope)
+        return None
+
+    def _exported(self, file: File, name: str, seen: set[tuple[int, str]]) -> Entity | None:
+        if (file.id, name) in seen:
+            return None
+        seen.add((file.id, name))
+        if found := self.snapshot.symbols_in(file, name, None):
+            return found[-1]
+        return self._through_imports(file, name, seen)
+
+    def _through_imports(
+        self, file: File, name: str, seen: set[tuple[int, str]]
+    ) -> Entity | None:
+        for fact in self.snapshot.imports(file, name):
+            if entity := self._imported(file, fact, seen):
+                return entity
+        for fact in self.snapshot.imports(file, STAR):
+            module = self.module(file, fact.module)
+            if module and (entity := self._exported(module, name, seen)):
+                return entity
+        return None
+
+    def _imported(
+        self, file: File, fact: ImportFact, seen: set[tuple[int, str]]
+    ) -> Entity | None:
+        module = self.module(file, fact.module) if fact.module else file
+        if fact.name is None:
+            return module
+        if module and (entity := self._exported(module, fact.name, seen)):
+            return entity
+        if file.language is Language.PYTHON:  # `from package import module`
+            separator = "" if fact.module.endswith(".") else "."
+            return self.module(file, f"{fact.module}{separator}{fact.name}")
+        return None
+
+    # -- members -----------------------------------------------------------
+
+    def _attribute(self, owner: Entity, name: str) -> Entity | None:
+        if isinstance(owner, File):
+            return self._exported(owner, name, set())
+        return self._member(owner, name)
+
+    def _member(self, owner: Symbol, name: str) -> Symbol | None:
+        if found := self.snapshot.symbols_in(owner.file, name, owner.id):
+            return found[-1]
+        return self._inherited(owner, name, {owner.id})
+
+    def _inherited(self, owner: Symbol, name: str, seen: set[int]) -> Symbol | None:
+        for base in self.snapshot.bases(owner):
+            for target in self.resolve(base).targets:
+                if target.id in seen:
+                    continue
+                seen.add(target.id)
+                if found := self.snapshot.symbols_in(target.file, name, target.id):
+                    return found[-1]
+                if inherited := self._inherited(target, name, seen):
+                    return inherited
+        return None
+
+    # -- modules -----------------------------------------------------------
+
+    def module(self, importer: File, written: str) -> File | None:
+        if importer.language is Language.PYTHON:
+            return self._python_module(importer, written)
+        return self._script_module(importer, written)
+
+    def _python_module(self, importer: File, written: str) -> File | None:
+        name = written.lstrip(".")
+        parts = name.split(".") if name else []
+        dots = len(written) - len(name)
+        if dots:
+            base = PurePosixPath(importer.path)
+            for _ in range(dots):
+                base = base.parent
+            return self._first_file(base.joinpath(*parts), ("__init__",))
+        return self._by_suffix(importer, parts)
+
+    def _script_module(self, importer: File, written: str) -> File | None:
+        if written.startswith("."):
+            parts: list[str] = []
+            for part in (*PurePosixPath(importer.path).parent.parts, *written.split("/")):
+                if part == "..":
+                    if not parts:
+                        return None
+                    parts.pop()
+                elif part not in {".", ""}:
+                    parts.append(part)
+            return self._first_file(PurePosixPath(*parts), ("index",))
+        # Path aliases such as "@/lib/api" put one alias segment before a real path.
+        # A plain package name has no second segment and stays external.
+        return self._by_suffix(importer, written.split("/")[1:])
+
+    def _first_file(self, base: PurePosixPath, indexes: tuple[str, ...]) -> File | None:
+        files = self.snapshot.files
+        # TypeScript sources are imported under the ".js" name they compile to.
+        stems = [str(base), *([str(base.with_suffix(""))] if base.suffix in SUFFIXES else [])]
+        if str(base) in files:
+            return files[str(base)]
+        for stem in stems:
+            for suffix in SUFFIXES:
+                if file := files.get(stem + suffix):
+                    return file
+        for index in indexes:
+            for suffix in SUFFIXES:
+                if file := files.get(str(base / (index + suffix))):
+                    return file
+        return None
+
+    def _by_suffix(self, importer: File, parts: list[str]) -> File | None:
+        """The file whose path ends with `parts`; the one closest to the importer wins."""
+        if not parts:
+            return None
+        wanted = tuple(parts[:-1]) + (PurePosixPath(parts[-1]).stem,)
+        found = [
+            file
+            for file in self._by_stem.get(wanted[-1], ())
+            if _same_family(file, importer) and _module_parts(file)[-len(wanted) :] == wanted
+        ]
+        return max(found, key=lambda f: (_shared(f, importer), -len(f.path)), default=None)
+
+
+def _has_members(symbol: Symbol) -> bool:
+    return symbol.kind in {SymbolKind.CLASS, SymbolKind.TYPE}
+
+
+def _self_receivers(language: Language) -> frozenset[str]:
+    extractor = PythonExtractor if language is Language.PYTHON else ScriptExtractor
+    return extractor.self_receivers
+
+
+def _same_family(a: File, b: File) -> bool:
+    return (a.language is Language.PYTHON) == (b.language is Language.PYTHON)
+
+
+def _module_parts(file: File) -> tuple[str, ...]:
+    path = PurePosixPath(file.path)
+    parts = path.parent.parts
+    return parts if path.stem in {"__init__", "index"} else (*parts, path.stem)
+
+
+def _shared(a: File, b: File) -> int:
+    count = 0
+    for left, right in zip(PurePosixPath(a.path).parts, PurePosixPath(b.path).parts, strict=False):
+        if left != right:
+            break
+        count += 1
+    return count

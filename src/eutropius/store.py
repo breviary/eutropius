@@ -1,0 +1,457 @@
+"""One SQLite file per project. Holds the facts, the search indexes and the indexed source.
+
+Source text lives next to the facts and everything is replaced in one transaction, so an
+answer can never combine new source with old relations.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from functools import cache, cached_property
+from pathlib import Path
+
+from .extract import language_of
+from .model import (
+    BindingFact,
+    File,
+    ImportFact,
+    Language,
+    Ref,
+    RefKind,
+    Symbol,
+    SymbolKind,
+)
+from .prepare import Content, Job, Prepared, prepare_all
+
+SCHEMA = """
+CREATE TABLE files (
+    id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, language TEXT NOT NULL,
+    size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, indexed_ns INTEGER NOT NULL,
+    digest BLOB NOT NULL, source BLOB NOT NULL
+);
+CREATE TABLE symbols (
+    id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
+    parent_id INTEGER, kind TEXT NOT NULL, name TEXT NOT NULL, qualname TEXT NOT NULL,
+    start_line INTEGER, end_line INTEGER, start_byte INTEGER, end_byte INTEGER, signature TEXT
+);
+CREATE INDEX symbols_name ON symbols(name);
+CREATE INDEX symbols_place ON symbols(file_id, name, parent_id);
+CREATE INDEX symbols_parent ON symbols(parent_id);
+CREATE TABLE refs (
+    file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
+    symbol_id INTEGER, kind TEXT NOT NULL, name TEXT NOT NULL, receiver TEXT, line INTEGER
+);
+CREATE INDEX refs_name ON refs(name);
+CREATE INDEX refs_symbol ON refs(symbol_id);
+CREATE INDEX refs_file ON refs(file_id);
+CREATE TABLE imports (
+    file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
+    alias TEXT NOT NULL, module TEXT NOT NULL, name TEXT
+);
+CREATE INDEX imports_file ON imports(file_id, alias);
+CREATE INDEX imports_name ON imports(name);
+CREATE TABLE bindings (
+    file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,
+    symbol_id INTEGER, variable TEXT NOT NULL, types TEXT NOT NULL
+);
+CREATE INDEX bindings_file ON bindings(file_id, variable);
+CREATE VIRTUAL TABLE symbol_names USING fts5(words, content='', contentless_delete=1);
+CREATE VIRTUAL TABLE symbol_texts USING fts5(words, content='', contentless_delete=1);
+CREATE VIRTUAL TABLE file_texts USING fts5(words, content='', contentless_delete=1);
+"""
+
+TABLES = re.findall(r"CREATE (?:VIRTUAL )?TABLE (\w+)", SCHEMA)[::-1]
+"""Children before the `files` table they reference."""
+
+SYMBOL_COLUMNS = """
+    s.id, s.parent_id, s.kind, s.name, s.qualname, s.start_line, s.end_line,
+    s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language
+"""
+
+MINIMUM_SQLITE = (3, 43, 0)
+"""First release with `contentless_delete`."""
+
+RACY_WINDOW_NS = 2_000_000_000
+"""FAT stores mtimes in 2 s steps, the coarsest in use. A file indexed this soon after its
+mtime may have changed again without the mtime moving, so it is hashed instead of trusted."""
+
+def code_version() -> str:
+    """Fingerprint of this package: changed extraction code invalidates old indexes."""
+    digest = hashlib.sha256()
+    for path in sorted(Path(__file__).parent.glob("*.py")):
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def cache_home() -> Path:
+    if override := os.environ.get("EUTROPIUS_HOME"):
+        return Path(override)
+    match sys.platform:
+        case "win32":
+            base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        case "darwin":
+            base = Path.home() / "Library" / "Caches"
+        case _:
+            base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "eutropius"
+
+
+@dataclass(frozen=True, slots=True)
+class SyncReport:
+    files: int
+    changed: int
+    removed: int
+    seconds: float
+
+
+@dataclass(frozen=True, slots=True)
+class KnownFile:
+    id: int
+    size: int
+    mtime_ns: int
+    indexed_ns: int
+    digest: bytes
+
+    def is_current(self, stat: os.stat_result) -> bool:
+        return (
+            (self.size, self.mtime_ns) == (stat.st_size, stat.st_mtime_ns)
+            and self.indexed_ns - self.mtime_ns > RACY_WINDOW_NS
+        )
+
+
+class Store:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        key = hashlib.sha256(os.path.normcase(self.root).encode()).hexdigest()[:16]
+        self.path = cache_home() / f"{self.root.name}-{key}.db"
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = self._open()
+
+    def _open(self) -> sqlite3.Connection:
+        if sqlite3.sqlite_version_info < MINIMUM_SQLITE:
+            needed = ".".join(map(str, MINIMUM_SQLITE))
+            raise RuntimeError(
+                f"SQLite {needed} or newer is required, this Python has {sqlite3.sqlite_version}. "
+                "A Python installed by uv includes a recent one."
+            )
+        db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        db.execute("PRAGMA busy_timeout = 60000")
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA synchronous = NORMAL")
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("BEGIN IMMEDIATE")
+        version = code_version()
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS meta (version TEXT NOT NULL)")
+            row = db.execute("SELECT version FROM meta").fetchone()
+            if row is None or row[0] != version:
+                for table in TABLES:
+                    db.execute(f"DROP TABLE IF EXISTS {table}")
+                for statement in SCHEMA.split(";"):
+                    db.execute(statement)
+                db.execute("DELETE FROM meta")
+                db.execute("INSERT INTO meta VALUES (?)", (version,))
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        return db
+
+    # -- writing -----------------------------------------------------------
+
+    def sync(self) -> SyncReport:
+        """Bring the index up to the working tree, uncommitted edits included.
+
+        Files are read and parsed before the write lock is taken, so other sessions keep
+        answering meanwhile. Two sessions may prepare the same file; the second one finds the
+        digest already stored and skips it.
+        """
+        started = time.perf_counter()
+        present = {path: language for path in self._list_files() if (language := language_of(path))}
+        known = self._known()
+        jobs: list[Job] = []
+        gone = known.keys() - present.keys()
+        for path, language in present.items():
+            row = known.get(path)
+            try:
+                stat = (self.root / path).stat()
+            except OSError:
+                gone |= {path} & known.keys()
+                continue
+            if row is None or not row.is_current(stat):
+                digest = row.digest if row else None
+                jobs.append(Job(self.root, path, language, stat.st_size, digest))
+        prepared = [item for item in prepare_all(jobs) if item]
+        changed = self._write(prepared, gone) if prepared or gone else 0
+        return SyncReport(len(present), changed, len(gone), time.perf_counter() - started)
+
+    def _known(self) -> dict[str, KnownFile]:
+        rows = self.db.execute("SELECT path, id, size, mtime_ns, indexed_ns, digest FROM files")
+        return {row[0]: KnownFile(*row[1:]) for row in rows}
+
+    def _write(self, prepared: list[Prepared], gone: set[str]) -> int:
+        changed = 0
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            known = self._known()  # another session may have written since
+            for path in gone & known.keys():
+                self._remove(known[path].id)
+            for item in prepared:
+                row = known.get(item.path)
+                if row and row.digest == item.digest:
+                    self.db.execute(
+                        "UPDATE files SET size = ?, mtime_ns = ?, indexed_ns = ? WHERE id = ?",
+                        (item.size, item.mtime_ns, item.read_ns, row.id),
+                    )
+                elif item.content:
+                    if row:
+                        self._remove(row.id)
+                    self._insert(item, item.content)
+                    changed += 1
+            self.db.execute("COMMIT")
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        return changed
+
+    def _list_files(self) -> list[str]:
+        """Git decides what belongs to the project, also in folders that are not repositories."""
+        listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        plain = subprocess.run(["git", "-C", str(self.root), *listing], capture_output=True)
+        if plain.returncode != 0:
+            empty = self._empty_repository()
+            plain = subprocess.run(
+                ["git", f"--git-dir={empty}", f"--work-tree={self.root}", *listing],
+                capture_output=True,
+                cwd=self.root,
+                check=True,
+            )
+        return list(dict.fromkeys(p for p in plain.stdout.decode("utf-8", "replace").split("\0") if p))
+
+    def _empty_repository(self) -> Path:
+        """Lets git apply ignore rules in a plain folder. Renamed into place when complete,
+        so sessions starting together never see half of it."""
+        empty = self.path.parent / "empty.git"
+        if not empty.exists():
+            with tempfile.TemporaryDirectory(dir=self.path.parent) as folder:
+                fresh = Path(folder) / "empty.git"
+                subprocess.run(["git", "init", "-q", "--bare", str(fresh)], check=True)
+                try:
+                    fresh.rename(empty)
+                except OSError:
+                    if not empty.exists():
+                        raise
+        return empty
+
+    def _remove(self, file_id: int) -> None:
+        for table in ("symbol_names", "symbol_texts"):
+            self.db.execute(
+                f"DELETE FROM {table} WHERE rowid IN (SELECT id FROM symbols WHERE file_id = ?)",
+                (file_id,),
+            )
+        self.db.execute("DELETE FROM file_texts WHERE rowid = ?", (file_id,))
+        self.db.execute("DELETE FROM files WHERE id = ?", (file_id,))
+
+    def _insert(self, item: Prepared, content: Content) -> None:
+        facts = content.facts
+        file_id = self.db.execute(
+            "INSERT INTO files (path, language, size, mtime_ns, indexed_ns, digest, source)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (
+                item.path, item.language, item.size, item.mtime_ns, item.read_ns, item.digest,
+                content.source,
+            ),
+        ).lastrowid
+        first = self.db.execute("SELECT coalesce(max(id), 0) + 1 FROM symbols").fetchone()[0]
+
+        def row_id(index: int | None) -> int | None:
+            return first + index if index is not None else None
+
+        self.db.executemany(
+            "INSERT INTO symbols VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    first + index, file_id, row_id(s.parent), s.kind, s.name, s.qualname,
+                    s.start_line, s.end_line, s.start_byte, s.end_byte, s.signature,
+                )
+                for index, s in enumerate(facts.symbols)
+            ],
+        )
+        for table, texts in (
+            ("symbol_names", content.name_words),
+            ("symbol_texts", content.text_words),
+        ):
+            self.db.executemany(
+                f"INSERT INTO {table} (rowid, words) VALUES (?, ?)", enumerate(texts, first)
+            )
+        self.db.execute(
+            "INSERT INTO file_texts (rowid, words) VALUES (?, ?)", (file_id, content.file_words)
+        )
+        self.db.executemany(
+            "INSERT INTO refs VALUES (?,?,?,?,?,?)",
+            [(file_id, row_id(r.scope), r.kind, r.name, r.receiver, r.line) for r in facts.refs],
+        )
+        self.db.executemany(
+            "INSERT INTO imports VALUES (?,?,?,?)",
+            [(file_id, i.alias, i.module, i.name) for i in facts.imports],
+        )
+        self.db.executemany(
+            "INSERT INTO bindings VALUES (?,?,?,?)",
+            [(file_id, row_id(b.scope), b.variable, " ".join(b.types)) for b in facts.bindings],
+        )
+
+    # -- reading -----------------------------------------------------------
+
+    @contextmanager
+    def snapshot(self) -> Iterator[Snapshot]:
+        """Every read inside sees one revision, even if another process syncs meanwhile."""
+        self.db.execute("BEGIN")
+        try:
+            yield Snapshot(self.db)
+        finally:
+            self.db.execute("COMMIT")
+
+    def close(self) -> None:
+        self.db.close()
+
+
+class Snapshot:
+    def __init__(self, db: sqlite3.Connection) -> None:
+        self.db = db
+        self._sizes: dict[str, int] = {}
+        # Nothing changes within a snapshot, and resolving asks the same things repeatedly.
+        self.symbols_named = cache(self.symbols_named)
+        self.symbols_in = cache(self.symbols_in)
+        self.imports = cache(self.imports)
+        self.bindings = cache(self.bindings)
+        self.bases = cache(self.bases)
+        self.aliases_of = cache(self.aliases_of)
+
+    @cached_property
+    def files(self) -> dict[str, File]:
+        rows = self.db.execute("SELECT id, path, language FROM files")
+        return {path: File(id_, path, Language(language)) for id_, path, language in rows}
+
+    def _symbols(self, condition: str, *values: object) -> list[Symbol]:
+        rows = self.db.execute(
+            f"SELECT {SYMBOL_COLUMNS} FROM symbols s JOIN files f ON f.id = s.file_id"
+            f" WHERE {condition} ORDER BY f.path, s.start_byte",
+            values,
+        )
+        return [
+            Symbol(
+                id=r[0], parent_id=r[1], kind=SymbolKind(r[2]), name=r[3], qualname=r[4],
+                start_line=r[5], end_line=r[6], start_byte=r[7], end_byte=r[8], signature=r[9],
+                file=File(r[10], r[11], Language(r[12])),
+            )
+            for r in rows
+        ]
+
+    def symbol(self, symbol_id: int) -> Symbol:
+        return self._symbols("s.id = ?", symbol_id)[0]
+
+    def file_ids(self, symbol_ids: Iterable[int]) -> dict[int, int]:
+        wanted = set(symbol_ids)
+        rows = self.db.execute("SELECT id, file_id FROM symbols")
+        return {symbol_id: file_id for symbol_id, file_id in rows if symbol_id in wanted}
+
+    def symbols_named(self, name: str) -> list[Symbol]:
+        return self._symbols("s.name = ?", name)
+
+    def symbols_in(self, file: File, name: str, parent: int | None) -> list[Symbol]:
+        return self._symbols(
+            "s.file_id = ? AND s.name = ? AND s.parent_id IS ?", file.id, name, parent
+        )
+
+    def top_level(self, file: File) -> list[Symbol]:
+        return self._symbols("s.file_id = ? AND s.parent_id IS NULL", file.id)
+
+    def members(self, symbol: Symbol) -> list[Symbol]:
+        return self._symbols("s.parent_id = ?", symbol.id)
+
+    def source(self, symbol: Symbol) -> str:
+        row = self.db.execute(
+            "SELECT substr(source, ?, ?) FROM files WHERE id = ?",
+            (symbol.start_byte + 1, symbol.end_byte - symbol.start_byte, symbol.file.id),
+        ).fetchone()
+        return row[0].decode("utf-8", "replace")
+
+    def _refs(self, condition: str, *values: object) -> list[Ref]:
+        rows = self.db.execute(
+            "SELECT f.id, f.path, f.language, r.symbol_id, r.kind, r.name, r.receiver, r.line"
+            f" FROM refs r JOIN files f ON f.id = r.file_id WHERE {condition}"
+            " ORDER BY f.path, r.line",
+            values,
+        )
+        return [
+            Ref(File(r[0], r[1], Language(r[2])), r[3], RefKind(r[4]), r[5], r[6], r[7])
+            for r in rows
+        ]
+
+    def refs_named(self, name: str) -> list[Ref]:
+        return self._refs("r.name = ?", name)
+
+    def refs_within(self, symbol: Symbol) -> list[Ref]:
+        return self._refs(
+            "r.symbol_id IN (WITH RECURSIVE inner(id) AS (SELECT ? UNION ALL"
+            " SELECT s.id FROM symbols s JOIN inner ON s.parent_id = inner.id)"
+            " SELECT id FROM inner)",
+            symbol.id,
+        )
+
+    def bases(self, symbol: Symbol) -> list[Ref]:
+        return self._refs("r.symbol_id = ? AND r.kind = ?", symbol.id, RefKind.INHERIT)
+
+    def imports(self, file: File, alias: str) -> list[ImportFact]:
+        rows = self.db.execute(
+            "SELECT alias, module, name FROM imports WHERE file_id = ? AND alias = ?",
+            (file.id, alias),
+        )
+        return [ImportFact(*row) for row in rows]
+
+    def aliases_of(self, name: str) -> set[str]:
+        rows = self.db.execute("SELECT DISTINCT alias FROM imports WHERE name = ?", (name,))
+        return {row[0] for row in rows}
+
+    def bindings(self, file: File, variable: str) -> list[BindingFact]:
+        rows = self.db.execute(
+            "SELECT symbol_id, variable, types FROM bindings WHERE file_id = ? AND variable = ?",
+            (file.id, variable),
+        )
+        return [BindingFact(row[0], row[1], tuple(row[2].split())) for row in rows]
+
+    def scores(self, table: str, term: str) -> dict[int, float]:
+        """BM25 of one term for every row that contains it.
+
+        A term found in more than half of the rows tells nothing apart. BM25 gives it no
+        weight, so neither stop words nor project jargon need a list.
+        """
+        rows = self.db.execute(
+            f"SELECT rowid, -rank FROM {table} WHERE {table} MATCH ?", (f'"{term}"',)
+        ).fetchall()
+        return dict(rows) if len(rows) * 2 <= self._size(table) else {}
+
+    def _size(self, table: str) -> int:
+        if table not in self._sizes:
+            owner = "files" if table == "file_texts" else "symbols"
+            self._sizes[table] = self.db.execute(f"SELECT count(*) FROM {owner}").fetchone()[0]
+        return self._sizes[table]
+
+    def file_size(self, file: File) -> int:
+        return self.db.execute("SELECT size FROM files WHERE id = ?", (file.id,)).fetchone()[0]
+
+    def counts(self) -> dict[str, int]:
+        return {
+            table: self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            for table in ("files", "symbols", "refs", "imports", "bindings")
+        }

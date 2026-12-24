@@ -1,0 +1,129 @@
+"""Facts extracted from source files, and the typed rows read back from the store."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class Language(StrEnum):
+    PYTHON = "python"
+    JAVASCRIPT = "javascript"
+    TYPESCRIPT = "typescript"
+    TSX = "tsx"
+
+
+class SymbolKind(StrEnum):
+    FUNCTION = "function"
+    METHOD = "method"
+    CLASS = "class"
+    TYPE = "type"
+    VARIABLE = "variable"
+
+    @property
+    def is_container(self) -> bool:
+        """Containers hold members and are shown as an outline, not as a body."""
+        return self is SymbolKind.CLASS
+
+
+class RefKind(StrEnum):
+    CALL = "call"
+    INHERIT = "inherit"
+    REFERENCE = "reference"
+
+
+class Confidence(StrEnum):
+    """RESOLVED followed scopes, imports or declared types. GUESS only matched a name."""
+
+    RESOLVED = "resolved"
+    GUESS = "guess"
+
+
+DEFAULT_EXPORT = "default"
+STAR = "*"
+
+
+@dataclass(frozen=True, slots=True)
+class SymbolFact:
+    kind: SymbolKind
+    name: str
+    qualname: str
+    parent: int | None
+    start_line: int
+    end_line: int
+    start_byte: int
+    end_byte: int
+    signature: str
+
+
+@dataclass(frozen=True, slots=True)
+class RefFact:
+    kind: RefKind
+    name: str
+    receiver: str | None
+    """None: bare name. Empty: an expression whose text says nothing about its type."""
+    scope: int | None
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class ImportFact:
+    alias: str
+    module: str
+    """Module as written in the source. Empty means this very file (default exports)."""
+    name: str | None
+    """None: the module itself is bound to the alias."""
+
+
+@dataclass(frozen=True, slots=True)
+class BindingFact:
+    """`variable` holds an instance of one of `types` inside `scope`."""
+
+    scope: int | None
+    variable: str
+    types: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class FileFacts:
+    symbols: list[SymbolFact] = field(default_factory=list)
+    refs: list[RefFact] = field(default_factory=list)
+    imports: list[ImportFact] = field(default_factory=list)
+    bindings: list[BindingFact] = field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True)
+class File:
+    id: int
+    path: str
+    language: Language
+
+
+@dataclass(frozen=True, slots=True)
+class Symbol:
+    id: int
+    file: File
+    parent_id: int | None
+    kind: SymbolKind
+    name: str
+    qualname: str
+    start_line: int
+    end_line: int
+    start_byte: int
+    end_byte: int
+    signature: str
+
+    @property
+    def address(self) -> str:
+        """The identifier agents pass back in follow-up queries."""
+        return f"{self.file.path}::{self.qualname}"
+
+
+@dataclass(frozen=True, slots=True)
+class Ref:
+    file: File
+    symbol_id: int | None
+    kind: RefKind
+    name: str
+    receiver: str | None
+    line: int
