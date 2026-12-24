@@ -119,6 +119,8 @@ class Resolver:
         """The same expression in the same place always means the same thing."""
         key = (ref.file.id, ref.symbol_id, ref.receiver, ref.name, ref.line)
         if key not in self._resolved:
+            # `class Page(Page.Base)` needs its own base to find its base.
+            self._resolved[key] = NOTHING
             self._resolved[key] = self._resolve(ref)
         return self._resolved[key]
 
@@ -425,7 +427,7 @@ class Resolver:
         found = [
             file
             for file in self._by_stem.get(wanted[-1], ())
-            if _same_family(file, importer) and _module_parts(file)[-len(wanted) :] == wanted
+            if same_family(file, importer) and _module_parts(file)[-len(wanted) :] == wanted
         ]
         return max(found, key=lambda f: (_shared(f, importer), -len(f.path)), default=None)
 
@@ -439,7 +441,7 @@ def _self_receivers(language: Language) -> frozenset[str]:
     return extractor.self_receivers
 
 
-def _same_family(a: File, b: File) -> bool:
+def same_family(a: File, b: File) -> bool:
     return (a.language is Language.PYTHON) == (b.language is Language.PYTHON)
 
 

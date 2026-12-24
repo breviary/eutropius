@@ -10,6 +10,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from eutropius.check import Affected, Change, Runner, changes
 from eutropius.explore import Explorer
 from eutropius.prepare import words
 from eutropius.store import Store
@@ -87,6 +88,13 @@ def test_call_through_declared_type_alias_and_package(store: Store) -> None:
     answer = ask(store, "Database.fetch")
     assert "used by: app/service.py: Service.load L10" in answer
     assert "maybe used by (name match only): app/service.py: run L15" in answer
+
+
+def test_class_that_inherits_through_its_own_name(store: Store, project: Path) -> None:
+    (project / "app/page.py").write_text(
+        "class Page(Page.Base):\n    def show(self):\n        self.render()\n", encoding="utf-8"
+    )
+    assert "## app/page.py::Page.show L2-3" in ask(store, "Page.show")
 
 
 def test_types_from_calls_with_and_return_annotations(store: Store, project: Path) -> None:
@@ -223,3 +231,73 @@ def test_mcp_round_trip(project: Path, tmp_path: Path) -> None:
     names, answer = anyio.run(call)
     assert names == ["explore"]
     assert "Service.load L10" in answer
+
+
+def git(project: Path, *arguments: str) -> None:
+    identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", *identity, *arguments], cwd=project, check=True, capture_output=True)
+
+
+def test_check_selects_tests_of_edited_code(store: Store, project: Path) -> None:
+    (project / "tests").mkdir()
+    (project / "tests/test_service.py").write_text(
+        "from app.service import Service\ndef test_load():\n    Service(None).load()\n"
+    )
+    (project / "tests/test_web.py").write_text("def test_nothing(): pass\n")
+    git(project, "init", "-q")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "start")
+    assert changes(project) == []
+    helpers = project / "app/helpers.py"
+    helpers.write_text(helpers.read_text().replace("upper", "lower"))
+    (project / "app/fresh.py").write_text("x = 1\n")
+    assert changes(project) == [Change("app/helpers.py", (range(2, 3),)), Change("app/fresh.py", ())]
+    store.sync()
+    with store.snapshot() as snapshot:
+        assert Affected(snapshot).select(changes(project))[0] == "tests/test_service.py"
+
+
+def test_check_reports_failures_and_stops_hanging_tests(tmp_path: Path) -> None:
+    def run(code: str, timeout: float = 60) -> str:
+        return Runner(tmp_path, (sys.executable, "-c", code), timeout).run(["-x.py"])
+
+    assert run("import sys; print('noise'); assert sys.argv[1] == './-x.py'").startswith("passed")
+    failed = run("print('early ' * 2000); print('last line'); raise SystemExit(3)")
+    assert failed.startswith("FAILED (exit 3)") and "last line" in failed
+    assert "[full output: " in failed and len(failed) < 5000
+    assert run("import time; time.sleep(60)", timeout=1).startswith("stopped after 1 s")
+    assert Runner(tmp_path, ("no-such-program",), 1).run([]).startswith("cannot start")
+
+
+def test_check_over_mcp(project: Path, tmp_path: Path) -> None:
+    git(project, "init", "-q")
+    (project / "test_helpers.py").write_text(
+        "from app.helpers import shout\ndef test_shout():\n    assert shout('a') == 'A'\n"
+    )
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "start")
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m", "eutropius", "--root", str(project), "mcp",
+            "--check", sys.executable, "-m", "pytest", "-q",
+        ],
+        env={"EUTROPIUS_HOME": str(tmp_path / "cache")},
+    )
+    helpers = project / "app/helpers.py"
+    good = helpers.read_text()
+
+    async def call() -> list[str]:
+        async with stdio_client(server) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            answers = []
+            for source in (good, good.replace("upper", "lower"), good + "# fixed\n"):
+                helpers.write_text(source)
+                result = await session.call_tool("check", {})
+                answers.append(result.content[0].text)
+            return answers
+
+    clean, broken, fixed = anyio.run(call)
+    assert clean == "no uncommitted edits"
+    assert broken.startswith("FAILED (exit 1)") and "test_shout" in broken
+    assert fixed.startswith("passed") and "test_helpers.py" in fixed

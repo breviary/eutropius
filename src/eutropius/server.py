@@ -1,4 +1,4 @@
-"""MCP server over stdio. One tool: every extra tool description costs context."""
+"""MCP server over stdio. Few tools: every tool description costs context."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from threading import Lock
 from mcp.server import MCPServer
 from mcp_types import ToolAnnotations
 
+from .check import Affected, Runner, changes
 from .explore import Explorer
 from .store import Store
 
@@ -28,7 +29,15 @@ resolved through scopes, imports or declared types. `maybe` relations matched by
 check them before relying on them. For text that is not in a symbol, use grep."""
 
 
-def serve(root: Path) -> None:
+CHECK_DESCRIPTION = """\
+Run the tests that your uncommitted edits can break. Call it after editing, before you finish.
+
+It finds those tests by itself, runs them, and returns `passed` or the failures. Fix what your
+edits broke and call it again. Tests may also have failed before your edits, or contradict what
+the user asked for: then say so instead of changing correct code."""
+
+
+def serve(root: Path, test_command: list[str], timeout: float) -> None:
     store = Store(root)
     lock = Lock()
     server = MCPServer("eutropius", instructions=INSTRUCTIONS, log_level="WARNING")
@@ -43,5 +52,23 @@ def serve(root: Path) -> None:
             store.sync()
             with store.snapshot() as snapshot:
                 return Explorer(snapshot).explore(query, budget_chars)
+
+    if test_command:
+        runner = Runner(store.root, tuple(test_command), timeout)
+
+        @server.tool(
+            description=CHECK_DESCRIPTION,
+            annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False),
+            structured_output=False,
+        )
+        def check() -> str:
+            edits = changes(store.root)
+            if not edits:
+                return "no uncommitted edits"
+            with lock:
+                store.sync()
+                with store.snapshot() as snapshot:
+                    tests = Affected(snapshot).select(edits)
+            return runner.run(tests) if tests else "no related tests found"
 
     server.run("stdio")

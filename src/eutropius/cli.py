@@ -19,13 +19,18 @@ def main() -> None:
     explore = commands.add_parser("explore", help="ask what the agent would ask")
     explore.add_argument("query", nargs="+")
     explore.add_argument("--budget", type=int, metavar="CHARS")
-    commands.add_parser("mcp", help="serve the explore tool over stdio")
+    mcp = commands.add_parser("mcp", help="serve the tools over stdio")
+    mcp.add_argument("--timeout", type=float, default=300, metavar="SECONDS", help="per test run")
+    mcp.add_argument(
+        "--check", nargs=argparse.REMAINDER, default=[], metavar="COMMAND",
+        help="last option: test command, to which the paths of related tests are added",
+    )
     options = parser.parse_args()
 
     if options.command == "mcp":
         from .server import serve
 
-        serve(options.root)
+        serve(options.root, options.check, options.timeout)
         return
     if isinstance(sys.stdout, TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")

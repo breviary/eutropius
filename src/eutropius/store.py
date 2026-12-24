@@ -683,6 +683,15 @@ class Snapshot:
             self._sizes[table] = self.db.execute(f"SELECT count(*) FROM {owner}").fetchone()[0]
         return self._sizes[table]
 
+    def files_with_tests(self) -> set[int]:
+        """Files that define a `test...` function or method, or call `test(...)` or `it(...)`."""
+        rows = self.db.execute(
+            "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
+            " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?",
+            (SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL),
+        )
+        return {file_id for (file_id,) in rows}
+
     def files_without_symbols(self) -> list[File]:
         rows = self.db.execute(
             "SELECT path FROM files f WHERE NOT EXISTS"
