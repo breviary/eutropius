@@ -884,3 +884,116 @@ def test_android_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         assert "java.io.PrintStream.println L" in ask("app.Square.twice", Direction.USES)
         assert "app.Main.total L" in ask("Java_app_Main_fast_1sum", Direction.USERS)
     store.close()
+
+
+JAVA = {
+    "src/main/java/shapes/Shape.java": """package shapes;
+
+public interface Shape {
+    int area();
+    default int twice() { return area() * 2; }
+}
+""",
+    "src/main/java/shapes/Square.java": """package shapes;
+
+public class Square implements Shape {
+    final int side;
+    public Square(int side) { this.side = side; }
+    public Square(String side) { this(Integer.parseInt(side)); }
+    @Override public int area() { return side * side; }
+    public Square grow(int by) { return new Square(side + by); }
+    public Square grow(String by) { return new Square(by); }
+}
+""",
+    "src/main/java/shapes/Box.java": """package shapes;
+
+public abstract class Box<T extends Shape, B extends Box<T, B>> {
+    abstract B self();
+    abstract T content();
+    B check() { return self(); }
+    <R> R with(Visitor<? super T, R> visitor) { return visitor.visit(content()); }
+    interface Visitor<A, R> { R visit(A value); }
+}
+""",
+    "src/main/java/app/Main.java": """package app;
+
+import java.util.*;
+import shapes.*;
+import static app.Names.label;
+
+record Size(int width, long depth) { }
+
+class Main {
+    private final Map<String, List<Square>> groups = new HashMap<>();
+
+    int listed(String name) {
+        return groups.get(name).stream().filter(s -> s.area() > 1).findFirst().get().grow(1).side;
+    }
+
+    int looped(Collection<? extends Shape> shapes) {
+        int sum = 0;
+        for (var shape : shapes) sum += shape.twice();
+        return sum;
+    }
+
+    <B extends Box<Square, B>> void boxed(B box) {
+        box.check().check().with(square -> square.grow("2"));
+    }
+
+    String named(Object value) {
+        Shape made = new Shape() { public int area() { return hidden(); } };
+        if (value instanceof Size size && size.depth() > 1) return label(size.width());
+        return label(made.area() + ", " + value);
+    }
+
+    private int hidden() { return 1; }
+}
+""",
+    "src/main/java/app/Names.java": """package app;
+
+class Names {
+    static String label(int number) { return "" + number; }
+    static String label(String text) { return text; }
+}
+""",
+    "src/test/java/app/MainTest.java": """package app;
+
+class MainTest { void sum() { new Main().looped(null); } }
+""",
+}
+
+
+def test_java(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for path, content in JAVA.items():
+        (tmp_path / "code" / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "code" / path).write_text(content)
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    store = Store(tmp_path / "code")
+    store.sync()
+
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+
+        def users(name: str, words: str = "") -> str:
+            """Of the overload whose first line has these words."""
+            parts = relations.answer(name, Direction.USERS).split("\n\n")
+            return next(part for part in parts if words in part.partition("\n")[0])
+
+        assert "Main.listed L" in users("Square.grow", "int by")
+        assert "Main.boxed" not in users("Square.grow", "int by")
+        assert "Main.boxed L" in users("Square.grow", "String by"), "bounds and lambdas give types"
+        assert "Main.boxed L" in users("Box.with") and "Main.boxed L" in users("Box.check")
+        assert "Main.looped L" in users("Shape.twice"), "wildcards and `var`"
+        assert "Main.named L" in users("Shape.area") and "Shape.twice L" in users("Shape.area")
+        above = users("Square.area").partition("overrides, and may be called through:")[2]
+        assert "Shape.area L" in above and "Main.listed L" in above
+        assert "Main.named.$Shape L" in users("Shape.area").partition("overridden in")[2]
+        assert "Main.named.$Shape.area L" in users("Main.hidden")
+        assert "Square.grow L" in users("Square.<init>", "int side")
+        assert "Square.<init> L" in users("Square.<init>", "int side"), "this(...)"
+        assert "Main.named L" in users("Names.label", "int number").replace("L24", "L")
+        assert "Main.named L" in users("Names.label", "String text")
+        assert "Main.named L" in users("Size.depth"), "the parts of a record can be called"
+        assert "in the tests of 1 files" in users("Main.looped")
+        assert "maybe" not in "".join(map(users, ("Shape.area", "Square.area", "Box.with", "Size.width")))
+    store.close()

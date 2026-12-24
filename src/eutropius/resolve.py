@@ -16,6 +16,7 @@ from pathlib import PurePosixPath
 from .assembly_names import ASSEMBLY, AssemblyNames
 from .cpp_types import CppTypes, is_constructor
 from .extract import SUFFIXES, PythonExtractor, ScriptExtractor
+from .java_types import JavaTypes
 from .model import (
     DEFAULT_EXPORT,
     RETURN,
@@ -98,6 +99,7 @@ class Resolver:
         self.rust = RustTypes(snapshot)
         self.cpp = CppTypes(snapshot)
         self.assembly = AssemblyNames(snapshot)
+        self.java = JavaTypes(snapshot)
         self.smali = SmaliNames(snapshot)
         self._by_stem: dict[str, list[File]] = {}
         for file in snapshot.files.values():
@@ -187,7 +189,7 @@ class Resolver:
     def _resolve(self, ref: Ref) -> Resolution:
         if names := self._own_rules(ref.file.language):
             answer = names.resolve(ref)
-            if not answer.targets and names not in (self.assembly, self.smali):
+            if not answer.targets and ref.file.language in {Language.RUST, Language.CPP}:
                 answer = self.assembly.passed_on(ref)
             sure = Confidence.RESOLVED if answer.is_certain else Confidence.GUESS
             return Resolution(answer.targets, sure)
@@ -225,10 +227,13 @@ class Resolver:
         )
         return Resolution(methods, Confidence.GUESS)
 
-    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | SmaliNames | None:
+    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | JavaTypes | SmaliNames | None:
         if language in ASSEMBLY:
             return self.assembly
-        return {Language.RUST: self.rust, Language.CPP: self.cpp, Language.SMALI: self.smali}.get(language)
+        return {
+            Language.RUST: self.rust, Language.CPP: self.cpp, Language.JAVA: self.java,
+            Language.SMALI: self.smali,
+        }.get(language)
 
     @staticmethod
     def _certain(entity: Entity | None) -> Resolution:
@@ -560,7 +565,7 @@ class Resolver:
         folders = {package.folder for package in self.snapshot.packages if not package.is_crate}
         found: dict[str, list[tuple[File, tuple[str, ...]]]] = defaultdict(list)
         for file in self.snapshot.files.values():
-            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, Language.SMALI, *ASSEMBLY}:
+            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, Language.JAVA, Language.SMALI, *ASSEMBLY}:
                 continue
             folder = file.path.rpartition("/")[0]
             while folder and folder not in folders:

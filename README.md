@@ -144,6 +144,7 @@ The 92% comes from a single question, which Claude Code alone read differently.
 | [ripgrep](https://github.com/BurntSushi/ripgrep), [just](https://github.com/casey/just), [axum](https://github.com/tokio-rs/axum) | rust-analyzer, 51,771 uses | 99.8% listed: 98.7% as fact, 1.1% as `maybe` |
 | C: [lua](https://github.com/lua/lua), [zlib](https://github.com/madler/zlib), [cJSON](https://github.com/DaveGamble/cJSON) | clang, 13,360 uses | 98.1% listed: 97.4% as fact, 0.7% as `maybe` |
 | C++: [pugixml](https://github.com/zeux/pugixml), [jsoncpp](https://github.com/open-source-parsers/jsoncpp), [tinyxml2](https://github.com/leethomason/tinyxml2), [yaml-cpp](https://github.com/jbeder/yaml-cpp), [fmt](https://github.com/fmtlib/fmt) | clang, 22,092 uses | 95.9% listed: 93.3% as fact, 2.6% as `maybe` |
+| Java: [RxJava](https://github.com/ReactiveX/RxJava), [commons-lang](https://github.com/apache/commons-lang), [jsoup](https://github.com/jhy/jsoup) | bytecode from javac, 25,640 calls | 99.9% listed: 98.9% as fact, 1.0% as `maybe` |
 | Three stripped `.exe` files, x86-64 | the compiler's list of 18,570 functions | all found but one |
 | | another disassembler, 39,408 pairs of caller and callee | all listed as fact but one |
 | [NewPipe](https://github.com/TeamNewPipe/NewPipe) as `.apk`, 11,501 classes | dexdump, 289,063 pairs of method and what it uses | all listed as fact |
@@ -158,6 +159,9 @@ only exists after macros are expanded.
 Of the facts about C and C++, 0.4% were wrong. All those projects guided the design, so expect less
 on yours: the first runs on unseen ones stated 76% to 93% as fact. Macros that change the syntax are
 the usual reason.
+
+Of the facts about Java, 0.1% differed from the bytecode. The comparison leaves out constructors that
+the compiler adds. The first run on unseen jsoup listed 96% as fact.
 
 One of the `.exe` files, [ripgrep](https://github.com/BurntSushi/ripgrep), was not used while
 building this, and nothing was missing in it. In a 32-bit `.exe`, which has no table of functions, 97%
@@ -178,12 +182,14 @@ and without it, for 7% more tokens. `check` made no measurable difference either
 
 ## Good to know
 
-Early release. Python, JavaScript, TypeScript, Rust, C, C++ and assembly (GNU, NASM and MASM
-syntax), on Windows, macOS and Linux, with Python 3.11 or newer and git.
+Early release. Python, JavaScript, TypeScript, Rust, C, C++, Java, smali and assembly (GNU, NASM and
+MASM syntax), on Windows, macOS and Linux, with Python 3.11 or newer and git.
 
 - Return types are followed when they are declared, or when every `return` makes its type plain.
 - Rust needs no build: macros are read as written, so what a macro generates is not seen.
 - C and C++ need no build either. Operators written as signs, such as `a << b`, are not listed.
+- Java needs no build and no JDK. What a library returns is unknown, unless it comes from a type of
+  yours, as in `List<Item>`. A constructor is asked for as `Item.<init>`, any use as `Item`.
 - Programs are read for x86, x86-64 and ARM64. Packed or encrypted ones have to be unpacked first, and
   strings are not found in 32-bit `.so` files.
 - Assembly labels are joined with the `extern` functions of Rust that call them. A jump to an address

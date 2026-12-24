@@ -733,16 +733,23 @@ class Snapshot:
 
         Not those of Rust, which marks tests one by one, often next to the code: `test_symbols`.
         In assembly, `test` is an instruction. Tests of C++ hide in macros, so there the path tells.
+        Those of Java have annotations such as `@Test`, or stand in a folder for tests.
         """
         rows = self.db.execute(
             "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
             " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?"
             " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?, ?)"
-            " UNION SELECT id FROM files WHERE language = ? AND path LIKE '%test%'",
+            " UNION SELECT id FROM files WHERE language = ? AND path LIKE '%test%'"
+            " UNION SELECT r.file_id FROM refs r JOIN files f ON f.id = r.file_id"
+            " WHERE r.name GLOB '*Test' AND r.kind = ? AND f.language = ?"
+            " AND EXISTS (SELECT 1 FROM imports i WHERE i.file_id = f.id AND i.alias = r.name"
+            " AND i.module LIKE '%junit%' OR i.file_id = f.id AND i.module LIKE '%.testng%')"
+            " UNION SELECT id FROM files WHERE language = ? AND '/' || path LIKE '%/test/%'",
             (
                 SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL,
                 Language.RUST, Language.ASSEMBLY, Language.INTEL_ASSEMBLY,
                 Language.CPP, Language.SMALI, Language.CPP,
+                RefKind.REFERENCE, Language.JAVA, Language.JAVA,
             ),
         )
         return {file_id for (file_id,) in rows}

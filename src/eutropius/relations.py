@@ -13,7 +13,6 @@ from .cpp_types import is_constructor
 from .explore import fold
 from .model import INDIRECT, Confidence, File, Language, RefKind, Symbol, SymbolKind
 from .resolve import Link, Resolver
-from .smali_names import tail
 from .store import Snapshot
 
 GUESS_CHARS = 2000
@@ -65,7 +64,7 @@ class Relations:
                 return "\n".join(_section(f"strings that contain `{target}` are used by", users))
             return f"strings that contain `{target}` exist, but nothing in the code uses them"
         if not found:
-            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++, smali and assembly files"
+            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++, Java, smali and assembly files"
         if len(found) > 1 and len({symbol.address for symbol in found}) == 1:
             # No address tells them apart: one method from several traits, or `#[cfg]` variants.
             return "\n\n".join("\n".join(self._walk(s, direction, steps, tests)) for s in found)
@@ -225,10 +224,10 @@ class Relations:
             return []
         is_trait = owner.file.language is Language.RUST
         above: list[str] = []
-        if owner is not symbol and symbol.file.language is Language.SMALI:
+        rules = {Language.SMALI: self.resolver.smali, Language.JAVA: self.resolver.java}.get(symbol.file.language)
+        if owner is not symbol and rules:
             entries = [
-                (m.file.path, f"{m.qualname} L{m.start_line}")
-                for m in self.resolver.smali.overridden(symbol, owner)
+                (m.file.path, f"{m.qualname} L{m.start_line}") for m in rules.overridden(symbol)
             ]
             above = ["overrides, and may be called through:", *_by_path(entries)] if entries else []
         below = [
@@ -246,9 +245,9 @@ class Relations:
                 for child in below
                 for member in self.snapshot.members(child)
                 if member.name == symbol.name
-                and (member.file.language is not Language.SMALI or tail(member) == tail(symbol))
+                and (not rules or symbol in rules.overridden(member))
             ]
-            if symbol.file.language is Language.SMALI:
+            if rules:
                 return [*above, title, *_by_path(sorted(entries))] if entries else above
             related = {owner.id, *(child.id for child in below)}
             others = [

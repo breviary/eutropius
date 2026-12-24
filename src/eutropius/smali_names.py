@@ -62,8 +62,11 @@ class SmaliNames:
             pending += self.bases(current)
         return None
 
-    def overridden(self, method: Symbol, owner: Symbol) -> list[Symbol]:
+    def overridden(self, method: Symbol) -> list[Symbol]:
         """The same method in the classes and interfaces above. Calls can go through those."""
+        if method.parent_id is None or method.name.startswith("<"):
+            return []
+        owner = self.snapshot.symbol(method.parent_id)
         found: dict[int, Symbol] = {}
         pending, seen = list(self.bases(owner)), {owner.id}
         while pending:
