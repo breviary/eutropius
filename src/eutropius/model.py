@@ -47,6 +47,8 @@ class Confidence(StrEnum):
 
 DEFAULT_EXPORT = "default"
 STAR = "*"
+UNKNOWN = "?"
+"""Type of a variable that also gets a value nobody can name."""
 RETURN = "return"
 """Binding name for what a function returns. A keyword, so no variable can have it."""
 

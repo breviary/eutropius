@@ -11,9 +11,11 @@ from .model import Confidence, Symbol, SymbolKind
 from .resolve import Link, Resolver
 from .store import Snapshot
 
-GUESS_CHARS = 1000
-"""Name matches are listed up to this length, or up to that of the resolved relations. A name
-as common as `get` matches everywhere, and such a list tells nothing."""
+GUESS_CHARS = 2000
+"""Name matches are listed up to this length, the least ambiguous first. A name as common as
+`get` matches everywhere, and a full list would tell nothing."""
+
+LINE_CHARS = 100
 
 
 class Direction(StrEnum):
@@ -53,6 +55,8 @@ class Relations:
                 links = self._links(symbol, direction)
                 shown = [link for link in links if tests or link.file.id not in self.tests]
                 lines += self._describe(f"step {step}: {symbol.qualname} {label}", shown)
+                if step == 1 and direction is Direction.USERS:
+                    lines += self._others(symbol, links, tests)
                 if step == 1 and len(shown) < len(links):
                     hidden = {link.file.id for link in links if link.file.id in self.tests}
                     lines.append(f"  and in {len(hidden)} test files")
@@ -74,13 +78,39 @@ class Relations:
         return self.resolver.callees(symbol)
 
     def _describe(self, title: str, links: list[Link]) -> list[str]:
-        sure = [link for link in links if link.confidence is Confidence.RESOLVED]
-        guesses = [link for link in links if link.confidence is Confidence.GUESS]
-        lines = _section(title, sure)
-        maybe = _section(f"{title}, maybe (only the name matches)", guesses)
-        if _length(maybe) <= max(_length(lines), GUESS_CHARS):
-            return lines + maybe
-        return [*(lines or [f"{title}:"]), f"  and {len(guesses)} places where only the name matches"]
+        lines = _section(title, [link for link in links if link.confidence is Confidence.RESOLVED])
+        guesses = {
+            (link.file.path, link.line): link
+            for link in links
+            if link.confidence is Confidence.GUESS
+        }
+        ranked = sorted(guesses.items(), key=lambda item: (item[1].alternatives, item[0]))
+        shown: list[str] = []
+        for (path, line), link in ranked:
+            name = link.symbol.qualname if link.symbol else "(module)"
+            code = self.snapshot.line(link.file, line)[:LINE_CHARS]
+            entry = f"  {path}: {name} L{line}: {code}"
+            if _length(shown) + len(entry) > GUESS_CHARS:
+                break
+            shown.append(entry)
+        if shown:
+            lines += [f"{title}, maybe (type unknown, judge by the line):", *shown]
+        if left := len(ranked) - len(shown):
+            lines.append(f"  and {left} more places where only the name matches")
+        return lines
+
+    def _others(self, symbol: Symbol, links: list[Link], tests: bool) -> list[str]:
+        """Say what was looked at and dismissed, so that nobody has to search for it again."""
+        listed = {(link.file.id, link.line) for link in links}
+        others = {
+            (ref.file.id, ref.line)
+            for name in self.resolver.names(symbol)
+            for ref in self.snapshot.refs_named(name)
+            if (tests or ref.file.id not in self.tests) and ref.symbol_id != symbol.id
+        } - listed
+        if not others:
+            return []
+        return [f"  other uses of the name `{symbol.name}`, checked, that mean another one: {len(others)}"]
 
     def _family(self, symbol: Symbol, tests: bool) -> list[str]:
         """Subclasses of a class. For a method, the subclasses that define their own version."""
@@ -105,6 +135,21 @@ class Relations:
                 for member in self.snapshot.members(child)
                 if member.name == symbol.name
             ]
+            related = {owner.id, *(child.id for child in below)}
+            others = [
+                s
+                for s in self.snapshot.symbols_named(symbol.name)
+                if s.kind is SymbolKind.METHOD
+                and s.parent_id not in related
+                and (tests or s.file.id not in self.tests)
+            ]
+            if entries and others:
+                return [
+                    title,
+                    *_by_path(sorted(entries)),
+                    f"  classes with a `{symbol.name}` that do not inherit from {owner.name},"
+                    f" checked: {len(others)}",
+                ]
         return [title, *_by_path(sorted(entries))] if entries else []
 
     def _subclasses(self, symbol: Symbol, seen: dict[int, Symbol]) -> dict[int, Symbol]:

@@ -6,6 +6,7 @@ can keep a stale edge.
 
 from __future__ import annotations
 
+import builtins
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .model import (
     DEFAULT_EXPORT,
     RETURN,
     STAR,
+    UNKNOWN,
     Confidence,
     File,
     ImportFact,
@@ -48,6 +50,30 @@ class Resolution:
 
 NOTHING = Resolution((), Confidence.RESOLVED)
 
+_CLASS_OF = {
+    language: "__class__" if language is Language.PYTHON else "constructor" for language in Language
+}
+_PRIMITIVES = frozenset(
+    {"string", "number", "boolean", "bigint", "symbol", "void", "null", "undefined", "never"}
+)
+_ANYTHING = frozenset({"Any", "any", "unknown", "object", "Object", "type"})
+"""Types that say nothing about the value."""
+
+
+def _is_class_name(language: Language, name: str) -> bool:
+    """Whether something outside the project is a class, going by its name.
+
+    An instance of an outside class is an outside object. What an outside *function* returns can
+    be ours: `getattr`, `next` and `copy` hand back what they were given.
+    """
+    if name in _ANYTHING:
+        return False
+    if language is Language.PYTHON and hasattr(builtins, name):
+        return isinstance(getattr(builtins, name), type)
+    if language is not Language.PYTHON and name in _PRIMITIVES:
+        return True
+    return name.lstrip("_")[:1].isupper()
+
 Entity = Symbol | File
 
 
@@ -56,6 +82,7 @@ class Resolver:
         self.snapshot = snapshot
         self._symbols: dict[int, Symbol] = {}
         self._resolved: dict[tuple[int, int | None, str | None, str, int], Resolution] = {}
+        self._lineages: dict[int, list[Symbol]] = {}
         self._users: dict[str, dict[int, list[tuple[Ref, Resolution]]]] = {}
         self.module = cache(self.module)
         self._by_stem: dict[str, list[File]] = {}
@@ -68,8 +95,7 @@ class Resolver:
     def callers(self, symbol: Symbol) -> list[Link]:
         """Uses of `symbol` anywhere in the project, itself excluded."""
         links: list[Link] = []
-        names = {symbol.name} | self.snapshot.aliases_of(symbol.name) | self._default_names(symbol)
-        for name in sorted(names):
+        for name in sorted(self.names(symbol)):
             for ref, resolution in self._users_by_target(name).get(symbol.id, ()):
                 if ref.symbol_id == symbol.id:
                     continue
@@ -78,6 +104,10 @@ class Resolver:
                     Link(user, ref.file, ref.line, resolution.confidence, len(resolution.targets))
                 )
         return links
+
+    def names(self, symbol: Symbol) -> set[str]:
+        """What the symbol is called anywhere, renaming imports included."""
+        return {symbol.name} | self.snapshot.aliases_of(symbol.name) | self._default_names(symbol)
 
     def _users_by_target(self, name: str) -> dict[int, list[tuple[Ref, Resolution]]]:
         """Resolves every use of a name once, however many symbols share that name."""
@@ -130,17 +160,26 @@ class Resolver:
             return self._certain(self._name(ref.file, ref.symbol_id, ref.name, ref.line))
         if ref.receiver == "super":
             owner = self._enclosing_class(ref.symbol_id)
-            return self._certain(self._inherited(owner, ref.name, {owner.id}) if owner else None)
+            member = self._inherited(owner, ref.name, {owner.id}) if owner else None
+            if member or not owner or self._has_outside_base(owner):
+                return self._certain(member)
+            # A mixin: the method belongs to a class it gets combined with.
         if ref.receiver in _self_receivers(ref.file.language):
             owner = self._enclosing_class(ref.symbol_id)
             member = self._member(owner, ref.name) if owner else None
-            if member or not owner or not self.snapshot.bases(owner):
+            if member:
                 return self._certain(member)
-        if ref.receiver:
+            if owner and self._holds(owner, ref.name):
+                return NOTHING
+        elif ref.receiver and ref.receiver != "super":
             known, owners = self._owners(ref.file, ref.symbol_id, ref.receiver, ref.line, frozenset())
             if known:
                 found = next((f for o in owners if (f := self._attribute(o, ref.name))), None)
-                if found or not owners:
+                held = ref.kind is RefKind.ATTRIBUTE and any(
+                    isinstance(o, Symbol) and self._holds(o, ref.name) for o in owners
+                )
+                # A module shows all it has. A class can get more from a base outside the project.
+                if found or held or all(isinstance(owner, File) for owner in owners):
                     return self._certain(found)
                 # Ours, but the member is out of sight: say `maybe` rather than nothing.
         methods = tuple(
@@ -174,14 +213,18 @@ class Resolver:
         if key in seen:
             return False, []
         seen |= {key}
+        if expression.endswith("()"):
+            return self._instances(file, scope, [expression[:-2]], line, seen)
         for place in self._scopes(scope):
+            if place is not None and place != scope and self.symbol(place).kind.has_members:
+                continue  # `self.x` is looked up below, base classes included
             if types := self._types(file, place, expression, line):
                 return self._instances(file, scope, types, line, seen)
         if imported := self.snapshot.imports(file, expression):
             entity = self._imported(file, imported[0], set())
             if entity is None:
                 return True, []
-            return (True, [entity]) if _has_members(entity) else (False, [])
+            return self._held_by(entity, seen)
         head, _, last = expression.rpartition(".")
         if not head:
             entity = (
@@ -189,19 +232,75 @@ class Resolver:
                 if expression in _self_receivers(file.language)
                 else self._name(file, scope, expression, line)
             )
-            return (True, [entity]) if entity and _has_members(entity) else (False, [])
+            return self._held_by(entity, seen) if entity else (False, [])
         understood, owners = self._owners(file, scope, head, line, seen)
-        if not owners:
-            return understood, []
+        if not owners or last == _CLASS_OF[file.language]:
+            return understood, owners
         for owner in owners:
-            if isinstance(owner, Symbol):
-                for me in _self_receivers(owner.file.language):
-                    if types := self._types(owner.file, owner.id, f"{me}.{last}"):
-                        return self._instances(owner.file, owner.id, types, owner.start_line, seen)
-            entity = self._attribute(owner, last)
-            if entity and _has_members(entity):
-                return True, [entity]
+            held: list[tuple[bool, list[Entity]]] = []
+            for place in self._lineage(owner) if isinstance(owner, Symbol) else ():
+                if types := self._attribute_types(place, last):
+                    held.append(
+                        self._instances(place.file, place.id, types, place.start_line, seen)
+                    )
+                if self.snapshot.symbols_in(place.file, last, place.id):
+                    break
+            if held:
+                found = [entity for _, entities in held for entity in entities]
+                return bool(found) or all(known for known, _ in held), found
+            if entity := self._attribute(owner, last):
+                return self._held_by(entity, seen)
         return False, []
+
+    def _held_by(self, entity: Entity, seen: frozenset[tuple[int, str]]) -> tuple[bool, list[Entity]]:
+        """The entity itself, or what a variable or property holds."""
+        if _has_members(entity):
+            return True, [entity]
+        if isinstance(entity, Symbol):
+            if entity.kind is SymbolKind.VARIABLE:
+                types = self._types(entity.file, None, entity.name)
+            elif _is_property(entity):
+                types = self._types(entity.file, entity.id, RETURN)
+            else:
+                types = []
+            key = (entity.id, entity.name)
+            if types and key not in seen:
+                return self._instances(entity.file, entity.id, types, entity.start_line, seen | {key})
+        return False, []
+
+    def _has_outside_base(self, owner: Symbol) -> bool:
+        return any(
+            not self.resolve(base).targets and self._comes_from_outside(base)
+            for place in self._lineage(owner)
+            for base in self.snapshot.bases(place)
+        )
+
+    def _comes_from_outside(self, base: Ref) -> bool:
+        """False for a base class that is a parameter or is computed."""
+        first = (base.receiver or base.name).partition(".")[0].removesuffix("()")
+        return hasattr(builtins, first) or bool(self.snapshot.imports(base.file, first))
+
+    def _attribute_types(self, owner: Symbol, name: str) -> list[str]:
+        """Types of `self.name`, wherever the class gives it a value."""
+        written = (name, *(f"{me}.{name}" for me in _self_receivers(owner.file.language)))
+        return [t for variable in written for t in self._types(owner.file, owner.id, variable)]
+
+    def _holds(self, owner: Symbol, name: str) -> bool:
+        return any(self._attribute_types(place, name) for place in self._lineage(owner))
+
+    def _lineage(self, owner: Symbol) -> list[Symbol]:
+        """The class and its base classes inside the project, nearest first."""
+        if owner.id not in self._lineages:
+            found = {owner.id: owner}
+            queue = [owner]
+            while queue:
+                for base in self.snapshot.bases(queue.pop(0)):
+                    for target in self.resolve(base).targets:
+                        if target.id not in found and target.kind is SymbolKind.CLASS:
+                            found[target.id] = target
+                            queue.append(target)
+            self._lineages[owner.id] = list(found.values())
+        return self._lineages[owner.id]
 
     def _types(
         self, file: File, scope: int | None, variable: str, line: int | None = None
@@ -232,19 +331,38 @@ class Resolver:
         found: list[Entity] = []
         understood = True
         for written in types:
+            if written == UNKNOWN:
+                understood = False
+                continue
+            if written.endswith("()"):  # `make()()`: nothing says what the result returns
+                understood = False
+                continue
             head, _, last = written.rpartition(".")
             if head:
                 known, owners = self._owners(file, scope, head, line, seen)
+                if owners and last == _CLASS_OF[file.language]:
+                    found.extend(owners)
+                    continue
                 entity = next((e for o in owners if (e := self._attribute(o, last))), None)
-                known = known and not (owners and entity is None)
+                known = known and not owners and _is_class_name(file.language, last)
+            elif written in _self_receivers(file.language):
+                entity = self._enclosing_class(scope)
+                known = entity is not None
+            elif written == "super":
+                owner = self._enclosing_class(scope)
+                found.extend(self._lineage(owner)[1:2] if owner else ())
+                continue
             else:
-                known, entity = True, self._name(file, scope, written, line)
+                entity = self._name(file, scope, written, line)
+                known = _is_class_name(file.language, written) and not any(
+                    self._types(file, place, written, line) for place in self._scopes(scope)
+                )
             if isinstance(entity, Symbol) and not _has_members(entity):
                 returned = self._types(entity.file, entity.id, RETURN)
                 known, owners = (
                     self._instances(
                         entity.file,
-                        entity.parent_id,
+                        entity.id,
                         returned,
                         entity.start_line,
                         seen | {(entity.id, RETURN)},
@@ -255,6 +373,7 @@ class Resolver:
                 found.extend(owners)
             elif entity:
                 found.append(entity)
+                known = True
             understood = understood and known
         return bool(found) or understood, found
 
@@ -320,7 +439,10 @@ class Resolver:
 
     def _attribute(self, owner: Entity, name: str) -> Entity | None:
         if isinstance(owner, File):
-            return self._exported(owner, name, set())
+            if found := self._exported(owner, name, set()):
+                return found
+            is_package = owner.path.endswith("__init__.py")
+            return self.module(owner, f".{name}") if is_package else None
         return self._member(owner, name)
 
     def _member(self, owner: Symbol, name: str) -> Symbol | None:

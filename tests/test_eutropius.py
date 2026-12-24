@@ -339,8 +339,9 @@ def test_relations_follow_steps_overrides_and_properties(store: Store, project: 
         assert "overridden in, directly and indirectly:\n  app/shapes.py: Cube L9" in users("Shape.draw")
         assert "Box L6, Cube L8" in users("app/shapes.py::Shape")
         certain, _, maybe = users("Shape.empty").partition("maybe")
-        assert "Shape.draw L5, paint L12" in certain and "other L16" in maybe
-        assert "other" not in users("Shape.draw")  # an attribute is not a call
+        assert "Shape.draw L5, paint L12" in certain and "other L16: return y.draw, y.empty" in maybe
+        assert "other L" not in users("Shape.draw")  # an attribute is not a call
+        assert "other uses of the name `draw`, checked, that mean another one: 1" in users("Shape.draw")
         assert "step 2: paint used by:\n  app/shapes.py: Cube.draw L10, show L14" in users("empty", 2)
         assert users("show").endswith("  and in 1 test files")
         assert "test_shapes.py: test_show L3" in users("show", tests=True)
@@ -348,3 +349,58 @@ def test_relations_follow_steps_overrides_and_properties(store: Store, project: 
         assert "2 symbols match" in users("draw")
         assert "app/shapes.py: paint L11" in relations.answer("show", Direction.USES)
         assert users("nothing").startswith("no symbol")
+
+
+def test_types_through_chains_returns_and_values(store: Store, project: Path) -> None:
+    (project / "app/chain.py").write_text(
+        "class Part:\n    def turn(self): ...\n    def append(self, x): ...\n"
+        "class Tool:\n"
+        "    part = Part()\n"
+        "    @property\n    def first(self):\n        return Part()\n"
+        "    def me(self):\n        return self\n"
+        "def build():\n    return Tool()\n"
+        "tool = build()\n"
+        "def chained():\n    build().me().first.turn()\n"
+        "def shared():\n    tool.part.turn()\n"
+        "def listed():\n    found = []\n    found.append(1)\n"
+        "def unsure(found=None):\n    found = found or []\n    found.append(1)\n"
+        "def called(make):\n    make().turn()\n"
+        "def hidden(build):\n    return build\n"
+        "TABLE = {'build': build}\n",
+        encoding="utf-8",
+    )
+    store.sync()
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+        certain, _, maybe = relations.answer("Part.turn", Direction.USERS).partition("maybe")
+        assert "chained L15, shared L17" in certain and "called L25" in maybe
+        appended = relations.answer("Part.append", Direction.USERS)
+        assert "listed" not in appended and "unsure L23" in appended
+        built = relations.answer("build", Direction.USERS)
+        assert "(module) L13,28" in built and "hidden" not in built
+
+
+def test_what_nobody_knows_is_maybe_and_not_dismissed(store: Store, project: Path) -> None:
+    (project / "app/unknown.py").write_text(
+        "from copy import copy\n"
+        "class Base:\n    def go(self): ...\n"
+        "class Mixin:\n    def go(self):\n        super().go()\n        self.stop()\n"
+        "class Both(Mixin, Base):\n    def stop(self): ...\n"
+        "    def again(self):\n        other = type(self)()\n        other.stop()\n"
+        "class Holder:\n    item = ()\n"
+        "    def __init__(self, item): self.item = item\n"
+        "class Lists(Holder):\n"
+        "    def fill(self): self.item = [1]\n"
+        "    def use(self): self.item.stop()\n"
+        "def outside(x):\n    copy(x).stop()\n    next(x).stop()\n"
+        "    item = x[0]\n    item.stop()\n",
+        encoding="utf-8",
+    )
+    store.sync()
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+        certain, _, maybe = relations.answer("Both.stop", Direction.USERS).partition("maybe")
+        assert "Both.again L12" in certain
+        for line in (7, 18, 20, 21, 23):
+            assert f"L{line}: " in maybe
+        assert "Mixin.go L6: super().go()" in relations.answer("Base.go", Direction.USERS)

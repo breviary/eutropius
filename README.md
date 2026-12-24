@@ -19,7 +19,7 @@ list.
 |---|---:|---:|---:|---:|
 | Claude Code | 67,458 | $0.104 | 30 s | 92% |
 | Claude Code + CodeGraph | 83,818 | $0.133 | 30 s | 100% |
-| **Claude Code + eutropius** | **30,522** | **$0.055** | **21 s** | **100%** |
+| **Claude Code + eutropius** | **33,822** | **$0.057** | **21 s** | **100%** |
 
 ## Start in 30 seconds
 
@@ -36,11 +36,12 @@ That is all. No server, no Docker, no API key, no configuration.
 ```text
 > relations("Extractor.split_target")
 
-src/eutropius/extract.py::Extractor.split_target L220-222: @abstractmethod def split_target(self, node: Node | None) -> tuple[str | None, str] | None
+src/eutropius/extract.py::Extractor.split_target L335-337: @abstractmethod def split_target(self, node: Node | None) -> tuple[str | None, str] | None
 overridden in, directly and indirectly:
-  src/eutropius/extract.py: PythonExtractor L348, ScriptExtractor L659
+  src/eutropius/extract.py: PythonExtractor L509, ScriptExtractor L908
 step 1: Extractor.split_target used by:
-  src/eutropius/extract.py: Extractor.add_ref L142
+  src/eutropius/extract.py: Extractor.add_ref L249
+  other uses of the name `split_target`, checked, that mean another one: 2
 ```
 
 Follow it further with `steps`, turn it around with `direction: uses`, or add `tests`:
@@ -50,13 +51,11 @@ Follow it further with `steps`, turn it around with `direction: uses`, or add `t
 
 src/eutropius/store.py::Snapshot.lookup L537-545: def lookup(self, written: str) -> list[Symbol]
 step 1: Snapshot.lookup used by:
-  src/eutropius/{explore.py: Explorer._lookup L222 | relations.py: Relations.answer L35}
+  src/eutropius/{explore.py: Explorer._lookup L222 | relations.py: Relations.answer L37}
 step 2: Explorer._lookup used by:
   src/eutropius/explore.py: Explorer._named L213
 step 2: Relations.answer used by:
-  src/eutropius/cli.py: main L60
-step 2: Relations.answer used by, maybe (only the name matches):
-  src/eutropius/server.py: serve.relations L70
+  src/eutropius/{cli.py: main L60 | server.py: serve.relations L71}
 ```
 
 ## Why eutropius
@@ -64,7 +63,8 @@ step 2: Relations.answer used by, maybe (only the name matches):
 - **Never stale.** Edit a file, ask a second later, get the new callers. No watcher to wait for, no
   commit needed.
 - **Never bluffs.** Relations followed through scopes, imports, inheritance and types are stated as
-  facts. Anything matched by name alone is marked `maybe`. Your agent knows the difference.
+  facts. Where the type is unknown it says `maybe` and shows the line of code. All other uses of
+  the name are counted, so there is rarely a reason to search again.
 - **Never pads.** Relations only, no source. Your agent opens the lines it needs.
 - **Never in the way.** In 20 ordinary Django bug fixes the agent never needed it, never called it,
   and solved as many as without it.
@@ -93,16 +93,18 @@ full test run.
 **Whole sessions.** Claude Code with Sonnet, one session per question, on Django (3,000 files). The
 questions: which classes override a method, who uses a function, and what reaches it within two
 calls. Targets were drawn at random. The answers were graded against the running classes of Django
-and [jedi](https://github.com/davidhalter/jedi), not against eutropius. The table above shows the 12
-questions that were asked after the tool was finished. Together with the first 12, which guided its
-design, it read **53% fewer** tokens than Claude Code alone (95% interval: 35% to 64%).
+and [jedi](https://github.com/davidhalter/jedi), not against eutropius. The table above shows 12
+questions that did not guide its design. An earlier version, on these and 12 more, read **53% fewer**
+tokens than Claude Code alone (95% interval: 35% to 64%). On 24 questions this version and that one
+read the same.
 The 92% comes from a single question, which Claude Code alone read differently.
 
 **Relations.**
 
 | | checked against | |
 |---|---|---:|
-| [click](https://github.com/pallets/click), [httpx](https://github.com/encode/httpx) | jedi, 1,000 sampled calls | 468 of 470 stated facts agree |
+| [Django](https://github.com/django/django) | 13,203 calls recorded while 2,433 of its tests ran | 99.5% listed: 62% as fact, 37% as `maybe` |
+| [click](https://github.com/pallets/click), [httpx](https://github.com/encode/httpx) | jedi, 1,000 sampled calls | 462 of 465 stated facts agree |
 | [hono](https://github.com/honojs/hono) | TypeScript compiler, 14,857 uses | 97% listed: 68% as fact, 29% as `maybe` |
 | [zustand](https://github.com/pmndrs/zustand) | TypeScript compiler, 1,328 uses | 100% listed: 80% as fact, 20% as `maybe` |
 
@@ -124,8 +126,7 @@ and without it, for 7% more tokens. `check` made no measurable difference either
 Early release. Python, JavaScript and TypeScript, on Windows, macOS and Linux, with Python 3.11 or
 newer and git.
 
-- Declared return types are followed, undeclared ones are not inferred. `make().run()` in one
-  expression is a `maybe`.
+- Return types are followed when they are declared, or when every `return` makes its type plain.
 - Reflection, dependency injection and other dynamic calls are invisible.
 - `eutro mcp --explore` adds a search tool that returns source. It is off by default: in 30 Django
   fixes it cost 40% more tokens and solved 18 instead of 17.
@@ -135,6 +136,8 @@ newer and git.
 ```console
 uv run pytest
 uv run python bench/edges.py PROJECT
+uv run python bench/runtime.py record PROJECT TRACE COMMAND...
+uv run python bench/runtime.py compare PROJECT TRACE
 uv run python bench/localize.py CLONE
 ```
 

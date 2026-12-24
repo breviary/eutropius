@@ -575,6 +575,10 @@ class Snapshot:
         source = self._file_source(symbol.file.id)
         return source[symbol.start_byte : symbol.end_byte].decode("utf-8", "replace")
 
+    def line(self, file: File, number: int) -> str:
+        lines = self._file_source(file.id).split(b"\n", number)
+        return lines[number - 1].decode("utf-8", "replace").strip() if number <= len(lines) else ""
+
     def _file_source(self, file_id: int) -> bytes:
         row = self.db.execute("SELECT source FROM files WHERE id = ?", (file_id,)).fetchone()
         return zlib.decompress(row[0])

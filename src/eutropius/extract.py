@@ -19,6 +19,7 @@ from .model import (
     DEFAULT_EXPORT,
     RETURN,
     STAR,
+    UNKNOWN,
     BindingFact,
     FileFacts,
     ImportFact,
@@ -51,6 +52,8 @@ GRAMMARS: dict[Language, Grammar] = {
 
 _IDENTIFIER = re.compile(r"[^\W\d][\w$]*")
 _DOTTED = re.compile(r"[^\W\d][\w$]*(\.#?[^\W\d][\w$]*)*")
+_CHAIN = re.compile(r"[^\W\d][\w$]*(\(\))?(\.#?[^\W\d][\w$]*(\(\))?)*")
+"""A receiver: names, and calls without their arguments, as in `make().parts`."""
 
 
 def language_of(path: str) -> Language | None:
@@ -74,13 +77,37 @@ def text(node: Node | None) -> str:
     return node.text.decode("utf-8", "replace") if node and node.text else ""
 
 
+_COLLECTIONS = (
+    "list|dict|set|frozenset|tuple|deque|defaultdict|OrderedDict|Counter"
+    "|List|Dict|Set|FrozenSet|Tuple|Deque|DefaultDict|Sequence|MutableSequence|Mapping"
+    "|MutableMapping|Iterable|Collection|Array|ReadonlyArray|Map|ReadonlyMap|ReadonlySet|WeakMap"
+    "|WeakSet|Record"
+)
+_CONTENTS = re.compile(rf"\b({_COLLECTIONS})\s*[\[<][^\[\]<>]*[\]>]")
+_INLINE_TYPE = re.compile(r"\{[^{}]*\}")
+_WRAPPERS = frozenset({
+    "non_null_expression", "parenthesized_expression", "as_expression", "await_expression",
+})
+_FUNCTIONS = frozenset({
+    "function_declaration", "generator_function_declaration", "method_definition",
+    "arrow_function", "function_expression", "generator_function",
+})
+
+
 class Extractor(ABC):
     self_receivers: ClassVar[frozenset[str]]
+    literal_types: ClassVar[dict[str, str]]
+    """Node type -> the built-in class it creates."""
 
     def __init__(self, source: bytes) -> None:
         self.source = source
         self.facts = FileFacts()
         self.scope: int | None = None
+        self.literals: set[tuple[int | None, str]] = set()
+        self.unknown: set[tuple[int | None, str]] = set()
+        self.called: set[str] = set()
+        self.hiding: set[tuple[int | None, str]] = set()
+        self.returns: dict[int, list[tuple[str, ...]]] = {}
 
     @property
     @abstractmethod
@@ -107,7 +134,87 @@ class Extractor(ABC):
             scope = handlers[node.type](node)
             if scope != self.scope:
                 enclosing.append((node.end_byte, scope))
+        self.finish()
         return self.facts
+
+    def finish(self) -> None:
+        """What only the whole file can tell."""
+        self.facts.refs = [ref for ref in self.facts.refs if not self.is_local(ref)]
+        attributes = {place for place in self.unknown if "." in place[1]}
+        # Without this, a name with an unknown value would pass for an outer one that is known.
+        told = self.called | {b.variable for b in self.facts.bindings}
+        told |= {symbol.name for symbol in self.facts.symbols}
+        told -= self.self_receivers
+        called = {place for place in self.unknown if place[1] in told}
+        for scope, variable in sorted(
+            attributes | called | (self.unknown & self.literals),
+            key=lambda place: (place[0] or 0, place[1]),
+        ):
+            self.add_binding(scope, variable, (UNKNOWN,))
+        declared = {b.scope for b in self.facts.bindings if b.variable == RETURN}
+        for function, returned in self.returns.items():
+            if function not in declared and all(returned):
+                types = tuple(dict.fromkeys(name for types in returned for name in types))
+                self.add_binding(function, RETURN, types)
+
+    def is_local(self, ref: RefFact) -> bool:
+        """A parameter or variable that hides whatever else has its name."""
+        scope = ref.scope if ref.receiver is None and ref.kind is not RefKind.INHERIT else None
+        while scope is not None:
+            place = (scope, ref.name)
+            holds = not self.facts.symbols[scope].kind.has_members
+            if holds and place in self.hiding:
+                return True
+            scope = self.facts.symbols[scope].parent
+        return False
+
+    def owns_scope(self, node: Node) -> bool:
+        """False inside a callback, which has no symbol and hides names only for itself."""
+        return True
+
+    def hide(self, node: Node, variable: str) -> None:
+        if self.scope is not None and self.owns_scope(node):
+            self.hiding.add((self.scope, variable))
+
+    def values(self, node: Node) -> int | None:
+        """Functions and classes that are stored or handed on without a call."""
+        for child in node.named_children:
+            if child.type in {"identifier", "shorthand_property_identifier"}:
+                self.facts.refs.append(
+                    RefFact(
+                        RefKind.REFERENCE, text(child), None, self.scope, child.start_point[0] + 1
+                    )
+                )
+        return self.scope
+
+    def unpacked(self, target: Node | None) -> None:
+        """Every name in a pattern gets a value whose type nobody writes down."""
+        for name in _DOTTED.finditer(text(target)):
+            if target:
+                self.hide(target, name.group())
+            self.unknown.add((self.binding_scope(name.group()), name.group()))
+
+    def returned(self, function: int | None, value: Node | None) -> None:
+        """Remember what `function` returns. An unknown value spoils the inference."""
+        if function is None or value is None or value.type in {"none", "null", "undefined"}:
+            return
+        symbol = self.facts.symbols[function]
+        wrapped = [w for w in symbol.signature.split() if w.startswith("@")]
+        if symbol.kind.has_members or any(not w.endswith(("property", "method")) for w in wrapped):
+            return
+        types = self.value_types(value)
+        self.called.update(name.partition("()")[0].partition(".")[0] for name in types)
+        self.returns.setdefault(function, []).append(types)
+
+    def value_types(self, value: Node) -> tuple[str, ...]:
+        if value.type in {"await", "await_expression"} and value.named_children:
+            value = value.named_children[0]
+        if literal := self.literal_types.get(value.type):
+            return (literal,)
+        if value.type in {"identifier", "this"}:
+            name = text(value)
+            return (name,) if name in self.self_receivers else self.types_of(name)
+        return self.produced_types(value)
 
     # -- recording ---------------------------------------------------------
 
@@ -142,6 +249,8 @@ class Extractor(ABC):
         split = self.split_target(target)
         if split:
             receiver, name = split
+            if receiver and "()" in receiver:
+                self.called.add(receiver.partition("()")[0].partition(".")[0])
             # A chained call starts lines above the name that is called.
             line = target.end_point[0] + 1 if target else 0
             self.facts.refs.append(
@@ -166,12 +275,18 @@ class Extractor(ABC):
         """Record `x = Foo()`, `x = make()` and `self.x = param`, which reveal a type."""
         if value is None:
             return
-        if value.type in {"await", "await_expression"} and value.named_children:
-            value = value.named_children[0]
-        types = self.produced_types(value)
-        if not types and value.type == "identifier":
-            types = self.types_of(text(value))
-        self.add_binding(self.binding_scope(variable), variable, types, declared)
+        types = self.value_types(value)
+        self.called.update(name.partition("()")[0].partition(".")[0] for name in types)
+        place = (self.binding_scope(variable), variable)
+        if not types:
+            self.unknown.add(place)
+        elif value.type in self.literal_types:
+            self.literals.add(place)
+        if value.type == "identifier":
+            self.add_ref(RefKind.REFERENCE, value)
+        if declared:
+            self.hide(declared, variable)
+        self.add_binding(*place, types, declared)
 
     def binding_scope(self, variable: str) -> int | None:
         """`self.x` belongs to the class; anything else to the current scope."""
@@ -226,17 +341,36 @@ class Extractor(ABC):
         """The class or function that is called, dotted as written. Resolving tells which."""
 
     @staticmethod
+    @abstractmethod
     def receiver_text(node: Node | None) -> str:
-        value = text(node)
-        return value if _DOTTED.fullmatch(value) else ""
+        """The names and calls a member is taken from. Empty: something else."""
 
 
 def type_names(annotation: Node | None) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(m.group() for m in _DOTTED.finditer(text(annotation))))
+    """Every type named, except what a collection contains: a `list[Item]` is not an `Item`."""
+    written = _INLINE_TYPE.sub("Record", text(annotation))
+    while (shorter := _CONTENTS.sub(r"\1", written)) != written:
+        written = shorter
+    return tuple(dict.fromkeys(m.group() for m in _DOTTED.finditer(written)))
 
 
 class PythonExtractor(Extractor):
     self_receivers = frozenset({"self", "cls"})
+    literal_types: ClassVar[dict[str, str]] = {
+        "string": "str",
+        "concatenated_string": "str",
+        "list": "list",
+        "list_comprehension": "list",
+        "dictionary": "dict",
+        "dictionary_comprehension": "dict",
+        "set": "set",
+        "set_comprehension": "set",
+        "tuple": "tuple",
+        "integer": "int",
+        "float": "float",
+        "true": "bool",
+        "false": "bool",
+    }
 
     @property
     def handlers(self) -> dict[str, Callable[[Node], int | None]]:
@@ -253,6 +387,13 @@ class PythonExtractor(Extractor):
             "as_pattern": self.with_alias,
             "typed_parameter": self.parameter,
             "typed_default_parameter": self.parameter,
+            "parameters": self.untyped,
+            "for_statement": self.loop,
+            **dict.fromkeys(
+                ("list", "tuple", "set", "pair", "conditional_expression", "boolean_operator"),
+                self.values,
+            ),
+            "return_statement": self.return_,
         }
 
     @staticmethod
@@ -267,6 +408,22 @@ class PythonExtractor(Extractor):
         )
         self.add_binding(symbol, RETURN, type_names(node.child_by_field_name("return_type")))
         return symbol
+
+    def return_(self, node: Node) -> int | None:
+        self.returned(self.scope, node.named_children[0] if node.named_children else None)
+        return self.values(node)
+
+    def untyped(self, node: Node) -> int | None:
+        for child in node.named_children:
+            if child.type == "default_parameter":
+                child = child.child_by_field_name("name") or child
+            self.unknown.add((self.scope, text(child)))
+            self.hide(child, text(child))
+        return self.scope
+
+    def loop(self, node: Node) -> int | None:
+        self.unpacked(node.child_by_field_name("left"))
+        return self.scope
 
     def with_alias(self, node: Node) -> int | None:
         """`with open_it() as x`"""
@@ -324,6 +481,8 @@ class PythonExtractor(Extractor):
         left = node.child_by_field_name("left")
         variable = self.receiver_text(left)
         if not variable or left is None:
+            if left and left.type in {"pattern_list", "tuple_pattern", "list_pattern"}:
+                self.unpacked(left)
             return self.scope
         statement = node.parent
         if self.scope is None and left.type == "identifier" and statement and statement.parent:
@@ -338,10 +497,12 @@ class PythonExtractor(Extractor):
             self.add_binding(self.binding_scope(member), member, type_names(annotation))
         else:
             self.bind_value(variable, node.child_by_field_name("right"))
+        self.hide(node, variable)
         return self.scope
 
     def parameter(self, node: Node) -> int | None:
         name = node.child_by_field_name("name") or node.named_children[0]
+        self.hide(node, text(name))
         self.add_binding(self.scope, text(name), type_names(node.child_by_field_name("type")))
         return self.scope
 
@@ -358,6 +519,31 @@ class PythonExtractor(Extractor):
             return self.split_target(node.child_by_field_name("value"))
         return None
 
+    @staticmethod
+    def receiver_text(node: Node | None) -> str:
+        parts: list[str] = []
+        while node:
+            if node.type == "attribute":
+                parts.append("." + text(node.child_by_field_name("attribute")))
+                node = node.child_by_field_name("object")
+            elif node.type == "call":
+                called = node.child_by_field_name("function")
+                arguments = node.child_by_field_name("arguments")
+                if text(called) == "type" and arguments and len(arguments.named_children) == 1:
+                    parts.append(".__class__")
+                    node = arguments.named_children[0]
+                else:
+                    parts.append("()")
+                    node = called
+            elif node.type in {"parenthesized_expression", "await"} and node.named_children:
+                node = node.named_children[0]
+            else:
+                literal = PythonExtractor.literal_types.get(node.type)
+                parts.append(f"{literal}()" if literal else text(node))
+                break
+        value = "".join(reversed(parts))
+        return value if _CHAIN.fullmatch(value) else ""
+
     def produced_types(self, value: Node) -> tuple[str, ...]:
         if value.type != "call":
             return ()
@@ -369,6 +555,15 @@ class ScriptExtractor(Extractor):
     """JavaScript and TypeScript, with or without JSX."""
 
     self_receivers = frozenset({"this"})
+    literal_types: ClassVar[dict[str, str]] = {
+        "string": "String",
+        "template_string": "String",
+        "array": "Array",
+        "number": "Number",
+        "regex": "RegExp",
+        "true": "Boolean",
+        "false": "Boolean",
+    }
     function_values: ClassVar[frozenset[str]] = frozenset(
         {"arrow_function", "function_expression", "generator_function"}
     )
@@ -402,6 +597,15 @@ class ScriptExtractor(Extractor):
             "jsx_self_closing_element": self.element,
             "import_statement": self.import_,
             "export_statement": self.export,
+            "return_statement": self.return_,
+            "formal_parameters": self.parameters,
+            "arrow_function": self.single_parameter,
+            "for_in_statement": self.loop,
+            **dict.fromkeys(
+                ("array", "pair", "object", "ternary_expression", "binary_expression",
+                 "jsx_expression"),
+                self.values,
+            ),
         }
 
     @staticmethod
@@ -518,9 +722,48 @@ class ScriptExtractor(Extractor):
         annotation = node.child_by_field_name("type")
         if annotation:
             self.add_binding(self.scope, variable, type_names(annotation), node)
-        else:
+        elif not (value and value.type in self.literal_types) or self.is_constant(declaration):
             self.bind_value(variable, value, node)
         return self.scope
+
+    def parameters(self, node: Node) -> int | None:
+        for child in node.named_children:
+            if child.type in {"required_parameter", "optional_parameter"}:
+                if child.child_by_field_name("type"):
+                    continue
+                child = child.child_by_field_name("pattern") or child
+            self.unpacked(child)
+        return self.scope
+
+    def single_parameter(self, node: Node) -> int | None:
+        self.unpacked(node.child_by_field_name("parameter"))
+        return self.scope
+
+    def loop(self, node: Node) -> int | None:
+        self.unpacked(node.child_by_field_name("left"))
+        return self.scope
+
+    @staticmethod
+    def is_constant(declaration: Node) -> bool:
+        return bool(declaration.children) and declaration.children[0].type == "const"
+
+    def return_(self, node: Node) -> int | None:
+        if self.owns_scope(node):
+            self.returned(self.scope, node.named_children[0] if node.named_children else None)
+        return self.values(node)
+
+    def owns_scope(self, node: Node) -> bool:
+        around = node.parent
+        while around and around.type not in _FUNCTIONS:
+            around = around.parent
+        if around and self.scope is not None:
+            symbol = self.facts.symbols[self.scope]
+            name = text(around.child_by_field_name("name"))
+            holder = around.parent
+            if holder and holder.type in {"variable_declarator", "public_field_definition"}:
+                name = text(holder.child_by_field_name("name"))
+            return name == symbol.name
+        return False
 
     def function_in(self, value: Node | None) -> Node | None:
         """The function itself, or the one wrapped by a call such as `memo(() => ...)`."""
@@ -557,6 +800,7 @@ class ScriptExtractor(Extractor):
     def parameter(self, node: Node) -> int | None:
         name = text(node.child_by_field_name("pattern"))
         types = type_names(node.child_by_field_name("type"))
+        self.hide(node, name)
         self.add_binding(self.scope, name, types, node)
         if any(child.type == "accessibility_modifier" for child in node.named_children):
             self.add_binding(self.enclosing_class(), f"this.{name}", types)
@@ -643,18 +887,23 @@ class ScriptExtractor(Extractor):
     @staticmethod
     def receiver_text(node: Node | None) -> str:
         """`a!.b`, `a?.b` and `(a as T).b` all mean `a.b` here."""
-        names: list[str] = []
+        parts: list[str] = []
         while node:
-            if node.type in {"non_null_expression", "parenthesized_expression", "as_expression"}:
+            if node.type in _WRAPPERS:
                 node = node.named_children[0] if node.named_children else None
             elif node.type == "member_expression":
-                names.append(text(node.child_by_field_name("property")))
+                parts.append("." + text(node.child_by_field_name("property")))
                 node = node.child_by_field_name("object")
+            elif node.type in {"call_expression", "new_expression"}:
+                parts.append("()")
+                is_new = node.type == "new_expression"
+                node = node.child_by_field_name("constructor" if is_new else "function")
             else:
-                names.append(text(node))
+                literal = ScriptExtractor.literal_types.get(node.type)
+                parts.append(f"{literal}()" if literal else text(node))
                 break
-        value = ".".join(reversed(names))
-        return value if _DOTTED.fullmatch(value) else ""
+        value = "".join(reversed(parts))
+        return value if _CHAIN.fullmatch(value) else ""
 
     def split_target(self, node: Node | None) -> tuple[str | None, str] | None:
         if node is None:

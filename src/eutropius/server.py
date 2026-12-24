@@ -26,8 +26,9 @@ direction: `users` (who calls or reads it, who overrides or subclasses it) or `u
 steps: follow the relation this many times, for example 2 for users of its users.
 tests: include uses in test files.
 
-Listed relations are resolved, and the list is complete for them. `maybe` means that only the
-name matches: check those lines if they matter."""
+Listed relations are resolved. Every other use of the name was looked at as well: `maybe` lists
+those whose receiver has no known type, each with its line of code, and the rest is counted as
+meaning another definition. Searching for the name again rarely finds more."""
 
 EXPLORE_DESCRIPTION = """\
 Find code and its relations in this project. Use it instead of grep and whole-file reads.

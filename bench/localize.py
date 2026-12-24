@@ -22,7 +22,6 @@ from eutropius.explore import Explorer
 from eutropius.extract import language_of
 from eutropius.store import Store
 
-
 BODY = re.compile(r"## (.+?)::.+ L(\d+)-(\d+) \((?!class)")
 GAP = re.compile(r"\.\.\. L(\d+)-(\d+)")
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))?")
