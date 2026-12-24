@@ -63,8 +63,12 @@ class AssemblyNames:
 
     def passed_on(self, ref: Ref) -> Answer:
         """A Rust name that nothing defines. A macro can turn it into the name of a label."""
-        if ref.receiver is not None or ref.kind not in {RefKind.CALL, RefKind.VALUE}:
+        is_plain = ref.receiver is None or ref.file.language is Language.CPP and "::" not in ref.receiver
+        if not is_plain or ref.kind not in {RefKind.CALL, RefKind.VALUE}:
             return Answer((), True)
+        if ref.file.language is Language.CPP:
+            found = self._exported(ref.name) if ref.receiver is None or ref.receiver.startswith('["c"') else []
+            return Answer(tuple(found), True)
         return Answer(tuple(self._exported(ref.name)), False)
 
     def _exported(self, name: str) -> list[Symbol]:

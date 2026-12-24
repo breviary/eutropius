@@ -16,6 +16,7 @@ from tree_sitter import Language as Grammar
 from tree_sitter import Node, Parser, Query, QueryCursor
 
 from .assembly import extract_assembly
+from .cpp import extract_cpp
 from .model import (
     DEFAULT_EXPORT,
     RETURN,
@@ -47,6 +48,10 @@ SUFFIXES: dict[str, Language] = {
     ".s": Language.ASSEMBLY,
     ".asm": Language.INTEL_ASSEMBLY,
     ".nasm": Language.INTEL_ASSEMBLY,
+    **dict.fromkeys(
+        (".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".inl", ".ipp", ".tpp"),
+        Language.CPP,
+    ),
 }
 
 GRAMMARS: dict[Language, Grammar] = {
@@ -71,6 +76,8 @@ def extract(source: bytes, language: Language) -> FileFacts:
         return extract_rust(source)
     if language in {Language.ASSEMBLY, Language.INTEL_ASSEMBLY}:
         return extract_assembly(source, is_intel=language is Language.INTEL_ASSEMBLY)
+    if language is Language.CPP:
+        return extract_cpp(source)
     extractor = PythonExtractor if language is Language.PYTHON else ScriptExtractor
     grammar = GRAMMARS[language]
     return extractor(source).run(Parser(grammar).parse(source).root_node, grammar)

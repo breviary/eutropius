@@ -1,4 +1,4 @@
-"""Command line entry point: `eutro index | relations | explore | mcp`."""
+"""Command line entry point: `eutro index | relations | explore | binary | mcp`."""
 
 from __future__ import annotations
 
@@ -26,6 +26,10 @@ def main() -> None:
     explore = commands.add_parser("explore", help="ask what the agent would ask")
     explore.add_argument("query", nargs="+")
     explore.add_argument("--budget", type=int, metavar="CHARS")
+    binary = commands.add_parser("binary", help="decompile a program with Ghidra, to index it")
+    binary.add_argument("program", type=Path)
+    binary.add_argument("folder", type=Path, help="new folder for the result")
+    binary.add_argument("--ghidra", type=Path, metavar="FOLDER", help="or set GHIDRA_INSTALL_DIR")
     mcp = commands.add_parser("mcp", help="serve the tools over stdio")
     mcp.add_argument("--explore", action="store_true", help="also offer search with source")
     mcp.add_argument("--timeout", type=float, default=300, metavar="SECONDS", help="per test run")
@@ -44,6 +48,15 @@ def main() -> None:
             test_command=options.check,
             timeout=options.timeout,
         )
+        return
+    if options.command == "binary":
+        from .binary import BinaryError, decompile
+
+        try:
+            files = decompile(options.program, options.folder, options.ghidra)
+        except BinaryError as error:
+            sys.exit(str(error))
+        print(f"{files} files in {options.folder}. Next: eutro --root {options.folder} index")
         return
     if isinstance(sys.stdout, TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8")

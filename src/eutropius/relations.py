@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from enum import StrEnum
 
+from .cpp_types import is_constructor
 from .explore import fold
-from .model import Confidence, File, Language, RefKind, Symbol, SymbolKind
+from .model import INDIRECT, Confidence, File, Language, RefKind, Symbol, SymbolKind
 from .resolve import Link, Resolver
 from .store import Snapshot
 
@@ -16,6 +18,10 @@ GUESS_CHARS = 2000
 `get` matches everywhere, and a full list would tell nothing."""
 
 LINE_CHARS = 100
+LINES_SHOWN = 12
+TEXT_CHARS = 400
+_MADE_UP = re.compile(r"_[0-9a-fA-F]{6,}$")
+"""Names such as `FUN_140001000` and `sub_401000`. There, the strings tell the most."""
 
 
 class Direction(StrEnum):
@@ -36,8 +42,18 @@ class Relations:
             found = self.snapshot.top_level(file)
         else:
             found = self.snapshot.lookup(written) or self._lookup_path(written)
+        if any(s.file.language is Language.CPP for s in found):
+            if any(s.kind is SymbolKind.CLASS for s in found):
+                found = [s for s in found if not is_constructor(s)]
+            found = list({d.id: d for s in found for d in self.resolver.cpp.definitions(s)}.values())
+        if not found and (texts := self.snapshot.texts(target.strip().strip("\"'"))):
+            users = (
+                Link(self.resolver.symbol(r.symbol_id), r.file, r.line, Confidence.RESOLVED)
+                for r in texts if r.symbol_id is not None
+            )
+            return "\n".join(_section(f"strings that contain `{target}` are used by", list(users)))
         if not found:
-            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust and assembly files"
+            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++ and assembly files"
         if len(found) > 1 and len({symbol.address for symbol in found}) == 1:
             # No address tells them apart: one method from several traits, or `#[cfg]` variants.
             return "\n\n".join("\n".join(self._walk(s, direction, steps, tests)) for s in found)
@@ -66,12 +82,17 @@ class Relations:
         level = [start]
         for step in range(1, steps + 1):
             following: list[Symbol] = []
+            ends: list[str] = []
             for symbol in level:
                 links = self._links(symbol, direction)
                 shown = [link for link in links if tests or not self._is_test(link.file, link.symbol)]
+                if step > 1 and not shown:
+                    ends.append(symbol.qualname)
                 lines += self._describe(f"step {step}: {symbol.qualname} {label}", shown)
                 if step == 1 and direction is Direction.USERS:
                     lines += self._others(symbol, links, tests)
+                elif direction is Direction.USES:
+                    lines += self._unnamed(symbol)
                 if step == 1 and len(shown) < len(links):
                     hidden = {k.file.id for k in links if self._is_test(k.file, k.symbol)}
                     lines.append(f"  and in the tests of {len(hidden)} files")
@@ -84,6 +105,8 @@ class Relations:
                         seen.add(link.symbol.id)
                         if not link.symbol.kind.is_container:
                             following.append(link.symbol)
+            if ends:
+                lines.append(f"step {step}: nothing for {', '.join(ends)}")
             level = following
         return lines if len(lines) > 1 else [*lines, "no relations found"]
 
@@ -114,6 +137,22 @@ class Relations:
             lines.append(f"  and {left} more places where only the name matches")
         return lines
 
+    def _unnamed(self, symbol: Symbol) -> list[str]:
+        """What a C or C++ function does that has no name: calls of pointers, and its strings."""
+        if symbol.file.language is not Language.CPP or symbol.kind.is_container:
+            return []
+        refs = self.snapshot.refs_within(symbol)
+        lines: list[str] = []
+        if calls := sorted({r.line for r in refs if r.name == INDIRECT}):
+            shown = ",".join(map(str, calls[:LINES_SHOWN]))
+            more = f" and {len(calls) - LINES_SHOWN} more" if len(calls) > LINES_SHOWN else ""
+            lines.append(f"  calls through pointers, target unknown: L{shown}{more}")
+        if _MADE_UP.search(symbol.name):
+            texts = dict.fromkeys(r.name for r in refs if r.kind is RefKind.TEXT)
+            if written := ", ".join(f'"{t}"' for t in texts):
+                lines.append(f"  strings: {written[:TEXT_CHARS]}")
+        return lines
+
     def _others(self, symbol: Symbol, links: list[Link], tests: bool) -> list[str]:
         """Say what was looked at and dismissed, so that nobody has to search for it again."""
         listed = {(link.file.id, link.line) for link in links}
@@ -136,7 +175,9 @@ class Relations:
     def _family(self, symbol: Symbol, tests: bool) -> list[str]:
         """Subclasses of a class. For a method, the subclasses that define their own version."""
         owner = symbol
-        if symbol.kind is SymbolKind.METHOD and symbol.parent_id is not None:
+        if symbol.kind is SymbolKind.METHOD and symbol.file.language is Language.CPP:
+            owner = self.resolver.cpp.owner(symbol) or symbol
+        elif symbol.kind is SymbolKind.METHOD and symbol.parent_id is not None:
             owner = self.resolver.symbol(symbol.parent_id)
         if owner.kind is SymbolKind.IMPL and owner is not symbol:
             return self._implemented(symbol, owner)
@@ -164,7 +205,7 @@ class Relations:
                 s
                 for s in self.snapshot.symbols_named(symbol.name)
                 if s.kind is SymbolKind.METHOD
-                and s.parent_id not in related
+                and self._owner_id(s) not in related
                 and (tests or not self._is_test(s.file, s))
             ]
             if entries and others and not is_trait:
@@ -175,6 +216,11 @@ class Relations:
                     f" checked: {len(others)}",
                 ]
         return [title, *_by_path(sorted(entries))] if entries else []
+
+    def _owner_id(self, method: Symbol) -> int | None:
+        if method.file.language is Language.CPP and (owner := self.resolver.cpp.owner(method)):
+            return owner.id
+        return method.parent_id
 
     def _implemented(self, method: Symbol, block: Symbol) -> list[str]:
         """The trait method behind a method of `impl Trait for Type`. Calls can go through it."""

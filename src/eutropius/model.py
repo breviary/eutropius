@@ -15,6 +15,8 @@ class Language(StrEnum):
     ASSEMBLY = "assembly"
     INTEL_ASSEMBLY = "intel assembly"
     """The syntax of NASM and MASM."""
+    CPP = "c++"
+    """C too, and what decompilers write."""
 
 
 class SymbolKind(StrEnum):
@@ -48,6 +50,8 @@ class RefKind(StrEnum):
     """A name where only a value can stand, for languages where types can share its name."""
     ATTRIBUTE = "attribute"
     """Read without a call. That uses a method only if it is a property."""
+    TEXT = "text"
+    """A string. In a decompiled program, often the only words left."""
 
 
 class Confidence(StrEnum):
@@ -172,6 +176,10 @@ class Answer:
     is_certain: bool
 
 
+DECLARED = "declared: "
+"""Starts the signature of a C or C++ symbol whose body or value is elsewhere."""
+INDIRECT = "(pointer)"
+"""Name of a call whose target is a value: `(*table[3])(x)`."""
 EXTERN = "extern { "
 """Starts the signature of a Rust function that is declared here and defined elsewhere."""
 

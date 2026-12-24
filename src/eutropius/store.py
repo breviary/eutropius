@@ -615,6 +615,10 @@ class Snapshot:
     def refs_named(self, name: str) -> list[Ref]:
         return self._refs("r.name = ?", name)
 
+    def texts(self, words: str) -> list[Ref]:
+        """Strings that contain `words`."""
+        return self._refs("r.kind = ? AND instr(lower(r.name), lower(?))", RefKind.TEXT, words)
+
     def refs_within(self, symbol: Symbol) -> list[Ref]:
         return self._refs(
             "r.symbol_id IN (WITH RECURSIVE inner(id) AS (SELECT ? UNION ALL"
@@ -726,15 +730,17 @@ class Snapshot:
         """Files that define a `test...` function or method, or call `test(...)` or `it(...)`.
 
         Not those of Rust, which marks tests one by one, often next to the code: `test_symbols`.
-        In assembly, `test` is an instruction.
+        In assembly, `test` is an instruction. Tests of C++ hide in macros, so there the path tells.
         """
         rows = self.db.execute(
             "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
             " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?"
-            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?)",
+            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?)"
+            " UNION SELECT id FROM files WHERE language = ? AND path LIKE '%test%'",
             (
                 SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL,
                 Language.RUST, Language.ASSEMBLY, Language.INTEL_ASSEMBLY,
+                Language.CPP, Language.CPP,
             ),
         )
         return {file_id for (file_id,) in rows}

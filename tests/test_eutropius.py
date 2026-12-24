@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import anyio
@@ -558,6 +558,156 @@ other:
 limit dd 7
 """,
 }
+
+
+CPP = {
+    "geo/shape.h": """
+#pragma once
+#include <memory>
+#include <vector>
+#define API __declspec(dllexport)
+namespace geo {
+class Shape {
+ public:
+  virtual ~Shape();
+  virtual double area() const = 0;
+  void draw(int times = 1);
+  void draw(const char* name, int times);
+};
+struct Circle : public Shape {
+  API double area() const override;
+  std::vector<Shape*> parts;
+};
+std::unique_ptr<Shape> make(int kind);
+enum Color { RED, BLUE };
+}
+""",
+    "geo/shape.cpp": """
+#include "shape.h"
+namespace geo {
+static int helper(int x) { return x + RED; }
+double Circle::area() const { return helper(3); }
+void Shape::draw(int times) { area(); }
+void Shape::draw(const char* name, int times) { draw(times); }
+std::unique_ptr<Shape> make(int kind) { return std::make_unique<Circle>(); }
+}
+""",
+    "main.cpp": """
+#include "geo/shape.h"
+static int helper(int x) { return x; }
+int main() {
+  auto shape = geo::make(helper(1));
+  shape->draw("a", 2);
+  auto circle = std::make_unique<geo::Circle>();
+  for (auto* part : circle->parts) part->area();
+  circle->area();
+}
+""",
+}
+
+
+def test_cpp_types_overloads_and_headers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ask = _asker(CPP, tmp_path, monkeypatch)
+    area = ask("Shape::area")
+    assert "overridden in" in area and "geo.Circle L15" in area
+    assert "geo.Shape.draw L6" in area and "main.cpp: main L8" in area
+    assert "main.cpp: main L9" in ask("Circle::area")
+    assert "geo/shape.cpp: geo.Circle.area L5" in ask("geo/shape.cpp::geo.helper")
+    assert "main.cpp: main L5" in ask("main.cpp::helper")
+    first, second = ask("geo::Shape::draw").split("\n\n")
+    assert "geo.Shape.draw L7" in first and "main" not in first
+    assert "main.cpp: main L6" in second
+    assert "geo.helper L4" in ask("RED")
+    assert "shape.cpp: geo.make L8" in ask("main", Direction.USES)
+
+
+DECOMPILED = {
+    "ghidra/program.h": """
+extern void *Shape::vftable[2];
+ulonglong FUN_140001000(undefined1 (*param_1) [32]);
+void thunk_FUN_140001000(...);
+""",
+    "ghidra/functions_0000.cpp": """
+#include "program.h"
+// 140001000
+ulonglong FUN_140001000(undefined1 (*param_1) [32])
+{
+  (**(code **)(*(longlong *)param_1 + 0x10))(param_1);
+  return 0;
+}
+// 140001100
+void thunk_FUN_140001000(...)
+{
+  FUN_140001000();
+}
+// 140001200
+undefined8 * FUN_140001200(undefined8 *param_1)
+{
+  ulonglong uVar1;
+  *param_1 = Shape::vftable;
+  if ((param_1 != (undefined8 *)0x0) &&
+     (uVar1 = FUN_140001000((undefined1 (*) [32])param_1),
+     (int)uVar1 != 0)) {
+    KERNEL32.DLL::OutputDebugStringA("bad shape");
+  }
+  return param_1;
+}
+""",
+    "ghidra/tables.cpp": """
+#include "program.h"
+void *Shape::vftable[2] = {
+  &FUN_140001000,
+  &FUN_140001200
+};
+""",
+    "ida/program.c": """
+__int64 __fastcall sub_401000(__int64 a1, unsigned int a2);
+_BOOL8 __usercall sub_401200@<rax>(int a1@<ecx>);
+int (__fastcall *off_403010[2])(__int64) = { &sub_401000, &sub_401200 }; // idb
+//----- (0000000000401000) ----
+__int64 __fastcall sub_401000(__int64 a1, unsigned int a2)
+{
+  *(_QWORD *)a1 = &Shape::`vftable';
+  return sub_401200(a2);
+}
+//----- (0000000000401200) ----
+_BOOL8 __usercall sub_401200@<rax>(int a1@<ecx>)
+{
+  return a1 == '`';
+}
+""",
+}
+
+
+def test_decompiled_programs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    ask = _asker(DECOMPILED, tmp_path, monkeypatch)
+    users = ask("FUN_140001000")
+    assert "FUN_140001200 L20" in users and "thunk_FUN_140001000 L12" in users
+    assert "tables.cpp: Shape.vftable L4" in users and "maybe" not in users
+    assert "calls through pointers, target unknown: L6" in ask("FUN_140001000", Direction.USES)
+    assert 'strings: "bad shape"' in ask("FUN_140001200", Direction.USES)
+    assert "FUN_140001200 L22" in ask("bad shape")
+    assert "sub_401000 L9" in ask("sub_401200") and "off_403010 L4" in ask("sub_401200")
+
+
+def _asker(
+    files: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., str]:
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    root = tmp_path / "project"
+    for path, source in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(source, encoding="utf-8")
+
+    def ask(target: str, direction: Direction = Direction.USERS) -> str:
+        store = Store(root)
+        store.sync()
+        with store.snapshot() as snapshot:
+            answer = Relations(snapshot).answer(target, direction)
+        store.close()
+        return answer
+
+    return ask
 
 
 def test_assembly_labels_macros_and_rust(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

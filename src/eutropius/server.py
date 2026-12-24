@@ -19,10 +19,10 @@ INSTRUCTIONS = (
 )
 
 RELATIONS_DESCRIPTION = """\
-Relations of one function, method, class or trait (Python, JavaScript, TypeScript, Rust)
-or assembly label, current with edits.
+Relations of one function, method, class or trait (Python, JavaScript, TypeScript, Rust,
+C, C++, also decompiled) or assembly label, current with edits.
 
-target: `path::Class.method`, `Class.method` or `name`.
+target: `path::Class.method`, `Class.method` or `name`. In decompiled code also the text of a string.
 direction: `users` (who calls or reads it, who overrides or subclasses it) or `uses`.
 steps: follow the relation this many times, for example 2 for users of its users.
 tests: include uses in test files.
