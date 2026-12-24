@@ -534,6 +534,16 @@ class Snapshot:
         )
         return {symbol_id: (place, file_id) for place, (symbol_id, file_id) in enumerate(rows)}
 
+    def lookup(self, written: str) -> list[Symbol]:
+        """Symbols that `path::Class.name`, `Class.name` or `name` can mean."""
+        path, _, qualname = written.rpartition("::")
+        return [
+            symbol
+            for symbol in self.symbols_named(qualname.rpartition(".")[2])
+            if (symbol.qualname == qualname or symbol.qualname.endswith(f".{qualname}"))
+            and (not path or symbol.file.path == path)
+        ]
+
     def symbols_named(self, name: str) -> list[Symbol]:
         return self._symbols("s.name = ?", name)
 

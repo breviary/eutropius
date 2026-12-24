@@ -217,16 +217,9 @@ class Explorer:
         return list({s.id: s for group in groups for s in group}.values()), unmatched
 
     def _lookup(self, token: str) -> list[Symbol]:
-        path, separator, qualname = token.rpartition("::")
-        if not separator and (file := self.snapshot.files.get(token)):
+        if file := self.snapshot.files.get(token):
             return self.snapshot.top_level(file)
-        name = qualname.rpartition(".")[2]
-        return [
-            symbol
-            for symbol in self.snapshot.symbols_named(name)
-            if (symbol.qualname == qualname or symbol.qualname.endswith(f".{qualname}"))
-            and (not path or symbol.file.path == path)
-        ]
+        return self.snapshot.lookup(token)
 
     # -- answering ---------------------------------------------------------
 

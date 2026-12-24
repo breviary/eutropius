@@ -195,6 +195,17 @@ class Extractor(ABC):
             (),
         )
 
+    def attribute(self, node: Node) -> int | None:
+        """`a.b` that is neither called nor assigned to. Those are recorded as such."""
+        parent = node.parent
+        recorded = parent and any(
+            parent.child_by_field_name(field) == node
+            for field in ("function", "constructor", "left")
+        )
+        if not recorded and not (parent and parent.type == "decorator"):
+            self.add_ref(RefKind.ATTRIBUTE, node)
+        return self.scope
+
     def arguments(self, node: Node) -> int | None:
         """Functions handed over as values (callbacks, dependencies) are uses too."""
         for child in node.named_children:
@@ -233,6 +244,7 @@ class PythonExtractor(Extractor):
             "function_definition": self.function,
             "class_definition": self.class_,
             "call": self.call,
+            "attribute": self.attribute,
             "argument_list": self.arguments,
             "decorator": self.decorator,
             "import_statement": self.import_,
@@ -383,6 +395,7 @@ class ScriptExtractor(Extractor):
             "required_parameter": self.parameter,
             "optional_parameter": self.parameter,
             "call_expression": self.call,
+            "member_expression": self.attribute,
             "new_expression": self.new,
             "arguments": self.arguments,
             "jsx_opening_element": self.element,

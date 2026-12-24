@@ -34,6 +34,8 @@ class RefKind(StrEnum):
     CALL = "call"
     INHERIT = "inherit"
     REFERENCE = "reference"
+    ATTRIBUTE = "attribute"
+    """Read without a call. That uses a method only if it is a property."""
 
 
 class Confidence(StrEnum):

@@ -1,7 +1,7 @@
 [project]
 name = "eutropius"
 version = "0.0.1"
-description = "Local code graph that helps AI coding agents read less"
+description = "Local code graph that tells AI coding agents who uses what"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

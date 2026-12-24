@@ -10,15 +10,26 @@ from mcp_types import ToolAnnotations
 
 from .check import Affected, Runner, changes
 from .explore import Explorer
+from .relations import Direction, Relations
 from .store import Store
 
 INSTRUCTIONS = (
-    "Local code graph of this project (Python, JavaScript, TypeScript), always in step with "
-    "uncommitted edits. Call `explore` before searching or reading files: one call returns the "
-    "relevant source, its line numbers, and who uses it."
+    "Call `relations` for who uses, calls, overrides or subclasses something, or what a change "
+    "reaches. It has followed imports, types and inheritance, so there is no need to grep again."
 )
 
-DESCRIPTION = """\
+RELATIONS_DESCRIPTION = """\
+Relations of one function, method or class (Python, JavaScript, TypeScript), current with edits.
+
+target: `path::Class.method`, `Class.method` or `name`.
+direction: `users` (who calls or reads it, who overrides or subclasses it) or `uses`.
+steps: follow the relation this many times, for example 2 for users of its users.
+tests: include uses in test files.
+
+Listed relations are resolved, and the list is complete for them. `maybe` means that only the
+name matches: check those lines if they matter."""
+
+EXPLORE_DESCRIPTION = """\
 Find code and its relations in this project. Use it instead of grep and whole-file reads.
 
 query: symbol names (`Store.sync`, `src/app.py::main`), a file path for its outline, or a
@@ -37,21 +48,39 @@ edits broke and call it again. Tests may also have failed before your edits, or 
 the user asked for: then say so instead of changing correct code."""
 
 
-def serve(root: Path, test_command: list[str], timeout: float) -> None:
+def serve(root: Path, *, explore: bool, test_command: list[str], timeout: float) -> None:
     store = Store(root)
     lock = Lock()
     server = MCPServer("eutropius", instructions=INSTRUCTIONS, log_level="WARNING")
 
     @server.tool(
-        description=DESCRIPTION,
+        description=RELATIONS_DESCRIPTION,
         annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True),
         structured_output=False,
     )
-    def explore(query: str, budget_chars: int | None = None) -> str:
+    def relations(
+        target: str,
+        direction: Direction = Direction.USERS,
+        steps: int = 1,
+        tests: bool = False,
+    ) -> str:
         with lock:
             store.sync()
             with store.snapshot() as snapshot:
-                return Explorer(snapshot).explore(query, budget_chars)
+                return Relations(snapshot).answer(target, direction, steps, tests)
+
+    if explore:
+        @server.tool(
+            name="explore",
+            description=EXPLORE_DESCRIPTION,
+            annotations=ToolAnnotations(read_only_hint=True, idempotent_hint=True),
+            structured_output=False,
+        )
+        def explore_code(query: str, budget_chars: int | None = None) -> str:
+            with lock:
+                store.sync()
+                with store.snapshot() as snapshot:
+                    return Explorer(snapshot).explore(query, budget_chars)
 
     if test_command:
         runner = Runner(store.root, tuple(test_command), timeout)

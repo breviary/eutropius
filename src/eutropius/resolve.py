@@ -22,6 +22,7 @@ from .model import (
     ImportFact,
     Language,
     Ref,
+    RefKind,
     Symbol,
     SymbolKind,
 )
@@ -143,7 +144,10 @@ class Resolver:
                     return self._certain(found)
                 # Ours, but the member is out of sight: say `maybe` rather than nothing.
         methods = tuple(
-            s for s in self.snapshot.symbols_named(ref.name) if s.kind is SymbolKind.METHOD
+            s
+            for s in self.snapshot.symbols_named(ref.name)
+            if s.kind is SymbolKind.METHOD
+            and (ref.kind is not RefKind.ATTRIBUTE or _is_property(s))
         )
         return Resolution(methods, Confidence.GUESS)
 
@@ -430,6 +434,13 @@ class Resolver:
             if same_family(file, importer) and _module_parts(file)[-len(wanted) :] == wanted
         ]
         return max(found, key=lambda f: (_shared(f, importer), -len(f.path)), default=None)
+
+
+def _is_property(symbol: Symbol) -> bool:
+    """`@property`, `@functools.cached_property` and the like, or `get x()`."""
+    if symbol.file.language is Language.PYTHON:
+        return any(w.startswith("@") and w.endswith("property") for w in symbol.signature.split())
+    return "get" in symbol.signature.partition("(")[0].split()[:-1]
 
 
 def _has_members(entity: Entity) -> bool:

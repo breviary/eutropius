@@ -13,6 +13,7 @@ from mcp.client.stdio import stdio_client
 from eutropius.check import Affected, Change, Runner, changes
 from eutropius.explore import Explorer
 from eutropius.prepare import words
+from eutropius.relations import Direction, Relations
 from eutropius.store import Store
 
 PROJECT = {
@@ -217,7 +218,7 @@ def test_sessions_indexing_at_once_agree(project: Path) -> None:
 def test_mcp_round_trip(project: Path, tmp_path: Path) -> None:
     server = StdioServerParameters(
         command=sys.executable,
-        args=["-m", "eutropius", "--root", str(project), "mcp"],
+        args=["-m", "eutropius", "--root", str(project), "mcp", "--explore"],
         env={"EUTROPIUS_HOME": str(tmp_path / "cache")},
     )
 
@@ -225,12 +226,18 @@ def test_mcp_round_trip(project: Path, tmp_path: Path) -> None:
         async with stdio_client(server) as streams, ClientSession(*streams) as session:
             await session.initialize()
             tools = await session.list_tools()
-            result = await session.call_tool("explore", {"query": "Database.fetch"})
-            return [tool.name for tool in tools.tools], result.content[0].text
+            texts = [
+                (await session.call_tool(name, arguments)).content[0].text
+                for name, arguments in (
+                    ("explore", {"query": "Database.fetch"}),
+                    ("relations", {"target": "Database.fetch"}),
+                )
+            ]
+            return [tool.name for tool in tools.tools], "\n".join(texts)
 
     names, answer = anyio.run(call)
-    assert names == ["explore"]
-    assert "Service.load L10" in answer
+    assert names == ["relations", "explore"]
+    assert answer.count("Service.load L10") == 2
 
 
 def git(project: Path, *arguments: str) -> None:
@@ -301,3 +308,43 @@ def test_check_over_mcp(project: Path, tmp_path: Path) -> None:
     assert clean == "no uncommitted edits"
     assert broken.startswith("FAILED (exit 1)") and "test_shout" in broken
     assert fixed.startswith("passed") and "test_helpers.py" in fixed
+
+
+def test_relations_follow_steps_overrides_and_properties(store: Store, project: Path) -> None:
+    (project / "app/shapes.py").write_text(
+        "class Shape:\n"
+        "    @property\n    def empty(self): ...\n"
+        "    def draw(self):\n        return self.empty\n"
+        "class Box(Shape):\n    pass\n"
+        "class Cube(Box):\n    def draw(self):\n        return paint(self)\n"
+        "def paint(x: Box):\n    return x.empty\n"
+        "def show():\n    return paint(Cube())\n"
+        "def other(y):\n    return y.draw, y.empty\n",
+        encoding="utf-8",
+    )
+    (project / "test_shapes.py").write_text(
+        "from app.shapes import show\ndef test_show():\n    show()\n", encoding="utf-8"
+    )
+    (project / "web/shape.ts").write_text(
+        "class Shape {\n  get size() { return 1 }\n  grow() { return this.size }\n}\n",
+        encoding="utf-8",
+    )
+    store.sync()
+    with store.snapshot() as snapshot:
+        relations = Relations(snapshot)
+
+        def users(target: str, steps: int = 1, tests: bool = False) -> str:
+            return relations.answer(target, Direction.USERS, steps, tests)
+
+        assert "overridden in, directly and indirectly:\n  app/shapes.py: Cube L9" in users("Shape.draw")
+        assert "Box L6, Cube L8" in users("app/shapes.py::Shape")
+        certain, _, maybe = users("Shape.empty").partition("maybe")
+        assert "Shape.draw L5, paint L12" in certain and "other L16" in maybe
+        assert "other" not in users("Shape.draw")  # an attribute is not a call
+        assert "step 2: paint used by:\n  app/shapes.py: Cube.draw L10, show L14" in users("empty", 2)
+        assert users("show").endswith("  and in 1 test files")
+        assert "test_shapes.py: test_show L3" in users("show", tests=True)
+        assert "web/shape.ts: Shape.grow L3" in users("size")
+        assert "2 symbols match" in users("draw")
+        assert "app/shapes.py: paint L11" in relations.answer("show", Direction.USES)
+        assert users("nothing").startswith("no symbol")
