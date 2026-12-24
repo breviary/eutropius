@@ -31,6 +31,7 @@ from .model import (
     SymbolKind,
 )
 from .rust_types import RustTypes
+from .smali_names import SmaliNames
 from .store import Snapshot
 
 
@@ -97,6 +98,7 @@ class Resolver:
         self.rust = RustTypes(snapshot)
         self.cpp = CppTypes(snapshot)
         self.assembly = AssemblyNames(snapshot)
+        self.smali = SmaliNames(snapshot)
         self._by_stem: dict[str, list[File]] = {}
         for file in snapshot.files.values():
             stem = next(reversed(_module_parts(file)), "")
@@ -111,7 +113,7 @@ class Resolver:
             return self.callers(owner) if owner else []
         links = [
             link
-            for declared in self.assembly.declarations(symbol)
+            for declared in (*self.assembly.declarations(symbol), *self.smali.declared(symbol))
             for link in self.callers(declared)
         ]
         for name in sorted(self.names(symbol)):
@@ -144,7 +146,7 @@ class Resolver:
 
     def callees(self, symbol: Symbol) -> list[Link]:
         """Project symbols that `symbol` uses."""
-        definitions = self.assembly.definitions(symbol)
+        definitions = self.assembly.definitions(symbol) or self.smali.native(symbol)
         links = {
             s.id: Link(s, s.file, s.start_line, Confidence.RESOLVED, len(definitions))
             for s in definitions
@@ -185,7 +187,7 @@ class Resolver:
     def _resolve(self, ref: Ref) -> Resolution:
         if names := self._own_rules(ref.file.language):
             answer = names.resolve(ref)
-            if not answer.targets and names is not self.assembly:
+            if not answer.targets and names not in (self.assembly, self.smali):
                 answer = self.assembly.passed_on(ref)
             sure = Confidence.RESOLVED if answer.is_certain else Confidence.GUESS
             return Resolution(answer.targets, sure)
@@ -223,10 +225,10 @@ class Resolver:
         )
         return Resolution(methods, Confidence.GUESS)
 
-    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | None:
+    def _own_rules(self, language: Language) -> RustTypes | AssemblyNames | CppTypes | SmaliNames | None:
         if language in ASSEMBLY:
             return self.assembly
-        return {Language.RUST: self.rust, Language.CPP: self.cpp}.get(language)
+        return {Language.RUST: self.rust, Language.CPP: self.cpp, Language.SMALI: self.smali}.get(language)
 
     @staticmethod
     def _certain(entity: Entity | None) -> Resolution:
@@ -558,7 +560,7 @@ class Resolver:
         folders = {package.folder for package in self.snapshot.packages if not package.is_crate}
         found: dict[str, list[tuple[File, tuple[str, ...]]]] = defaultdict(list)
         for file in self.snapshot.files.values():
-            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, *ASSEMBLY}:
+            if file.language in {Language.PYTHON, Language.RUST, Language.CPP, Language.SMALI, *ASSEMBLY}:
                 continue
             folder = file.path.rpartition("/")[0]
             while folder and folder not in folders:

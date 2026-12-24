@@ -737,12 +737,12 @@ class Snapshot:
         rows = self.db.execute(
             "SELECT file_id FROM symbols WHERE name GLOB 'test*' AND kind IN (?, ?)"
             " UNION SELECT file_id FROM refs WHERE name IN ('test', 'it') AND kind = ?"
-            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?)"
+            " EXCEPT SELECT id FROM files WHERE language IN (?, ?, ?, ?, ?)"
             " UNION SELECT id FROM files WHERE language = ? AND path LIKE '%test%'",
             (
                 SymbolKind.FUNCTION, SymbolKind.METHOD, RefKind.CALL,
                 Language.RUST, Language.ASSEMBLY, Language.INTEL_ASSEMBLY,
-                Language.CPP, Language.CPP,
+                Language.CPP, Language.SMALI, Language.CPP,
             ),
         )
         return {file_id for (file_id,) in rows}

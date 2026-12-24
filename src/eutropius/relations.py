@@ -13,6 +13,7 @@ from .cpp_types import is_constructor
 from .explore import fold
 from .model import INDIRECT, Confidence, File, Language, RefKind, Symbol, SymbolKind
 from .resolve import Link, Resolver
+from .smali_names import tail
 from .store import Snapshot
 
 GUESS_CHARS = 2000
@@ -64,7 +65,7 @@ class Relations:
                 return "\n".join(_section(f"strings that contain `{target}` are used by", users))
             return f"strings that contain `{target}` exist, but nothing in the code uses them"
         if not found:
-            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++ and assembly files"
+            return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++, smali and assembly files"
         if len(found) > 1 and len({symbol.address for symbol in found}) == 1:
             # No address tells them apart: one method from several traits, or `#[cfg]` variants.
             return "\n\n".join("\n".join(self._walk(s, direction, steps, tests)) for s in found)
@@ -165,9 +166,11 @@ class Relations:
         """What a function does that has no name: calls of pointers, and its strings."""
         if symbol.file.language in ASSEMBLY and symbol.kind is SymbolKind.FUNCTION:
             return self._unnamed_in_assembly(symbol)
-        if symbol.file.language is not Language.CPP or symbol.kind.is_container:
+        if symbol.file.language not in {Language.CPP, Language.SMALI} or symbol.kind.is_container:
             return []
         refs = self.snapshot.refs_within(symbol)
+        if symbol.file.language is Language.SMALI:
+            return _nameless(set(), [r.name for r in refs if r.kind is RefKind.TEXT])
         texts = [r.name for r in refs if r.kind is RefKind.TEXT] if _MADE_UP.search(symbol.name) else []
         return _nameless({r.line for r in refs if r.name == INDIRECT}, texts)
 
@@ -221,6 +224,13 @@ class Relations:
         if owner.kind is not SymbolKind.CLASS:
             return []
         is_trait = owner.file.language is Language.RUST
+        above: list[str] = []
+        if owner is not symbol and symbol.file.language is Language.SMALI:
+            entries = [
+                (m.file.path, f"{m.qualname} L{m.start_line}")
+                for m in self.resolver.smali.overridden(symbol, owner)
+            ]
+            above = ["overrides, and may be called through:", *_by_path(entries)] if entries else []
         below = [
             child
             for child in self._subclasses(owner, {}).values()
@@ -236,7 +246,10 @@ class Relations:
                 for child in below
                 for member in self.snapshot.members(child)
                 if member.name == symbol.name
+                and (member.file.language is not Language.SMALI or tail(member) == tail(symbol))
             ]
+            if symbol.file.language is Language.SMALI:
+                return [*above, title, *_by_path(sorted(entries))] if entries else above
             related = {owner.id, *(child.id for child in below)}
             others = [
                 s

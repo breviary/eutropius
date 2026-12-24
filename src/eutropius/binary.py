@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import zipfile
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -43,8 +44,11 @@ def disassemble(program: Path, folder: Path) -> int:
     from .machine import Program
 
     _check(program, folder)
+    data = program.read_bytes()
+    if data[:4] == b"dex\n" or data[:2] == b"PK":
+        return _app(data, program, folder)
     try:
-        read = Program(read_image(program.read_bytes()))
+        read = Program(read_image(data))
     except ImageError as error:
         raise BinaryError(f"{program}: {error}") from error
     folder.mkdir(parents=True, exist_ok=True)
@@ -57,6 +61,20 @@ def disassemble(program: Path, folder: Path) -> int:
     _write(folder / "data.s", read.write_data())
     _write(folder / "imports.s", read.write_imports())
     return len(list(folder.glob("*.s")))
+
+
+def _app(data: bytes, program: Path, folder: Path) -> int:
+    from .dex import DexError, read_dex, write_smali
+
+    try:
+        files = list(write_smali(read_dex(data)))
+    except (DexError, zipfile.BadZipFile) as error:
+        raise BinaryError(f"{program}: {error}") from error
+    for path, lines in files:
+        place = folder / path
+        place.parent.mkdir(parents=True, exist_ok=True)
+        _write(place, lines)
+    return len(files)
 
 
 def _write(path: Path, lines: Iterable[str]) -> None:

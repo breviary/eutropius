@@ -32,6 +32,7 @@ from .model import (
     SymbolKind,
 )
 from .rust import extract_rust
+from .smali import extract_smali
 
 SUFFIXES: dict[str, Language] = {
     ".py": Language.PYTHON,
@@ -46,6 +47,7 @@ SUFFIXES: dict[str, Language] = {
     ".tsx": Language.TSX,
     ".rs": Language.RUST,
     ".s": Language.ASSEMBLY,
+    ".smali": Language.SMALI,
     ".asm": Language.INTEL_ASSEMBLY,
     ".nasm": Language.INTEL_ASSEMBLY,
     **dict.fromkeys(
@@ -76,6 +78,8 @@ def extract(source: bytes, language: Language) -> FileFacts:
         return extract_rust(source)
     if language in {Language.ASSEMBLY, Language.INTEL_ASSEMBLY}:
         return extract_assembly(source, is_intel=language is Language.INTEL_ASSEMBLY)
+    if language is Language.SMALI:
+        return extract_smali(source)
     if language is Language.CPP:
         return extract_cpp(source)
     extractor = PythonExtractor if language is Language.PYTHON else ScriptExtractor

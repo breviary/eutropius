@@ -90,8 +90,8 @@ full test run.
 
 ## Read a program without its source
 
-`.exe`, `.dll` and `.so` files become assembly that your agent can ask about. Nothing else has to be
-installed:
+`.exe`, `.dll` and `.so` files become assembly that your agent can ask about, and `.apk` and `.dex`
+files become smali. Nothing else has to be installed:
 
 ```console
 eutro binary program.exe listing
@@ -113,6 +113,10 @@ reaches a function within two calls:
 
 Both read the same listing. The truth came from another disassembler. The questions were drawn at
 random and asked once.
+
+In an Android app nearly every relation is a fact, because its code keeps full names and types.
+A `native` method is joined with its function when the `.so` file is disassembled into the same
+folder. Smali written by apktool can be indexed too.
 
 If you prefer C++ and have [Ghidra](https://github.com/NationalSecurityAgency/ghidra), add
 `--ghidra /path/to/ghidra`.
@@ -142,6 +146,7 @@ The 92% comes from a single question, which Claude Code alone read differently.
 | C++: [pugixml](https://github.com/zeux/pugixml), [jsoncpp](https://github.com/open-source-parsers/jsoncpp), [tinyxml2](https://github.com/leethomason/tinyxml2), [yaml-cpp](https://github.com/jbeder/yaml-cpp), [fmt](https://github.com/fmtlib/fmt) | clang, 22,092 uses | 95.9% listed: 93.3% as fact, 2.6% as `maybe` |
 | Three stripped `.exe` files, x86-64 | the compiler's list of 18,570 functions | all found but one |
 | | another disassembler, 39,408 pairs of caller and callee | all listed as fact but one |
+| [NewPipe](https://github.com/TeamNewPipe/NewPipe) as `.apk`, 11,501 classes | dexdump, 289,063 pairs of method and what it uses | all listed as fact |
 | One library as `.so`, x86-64, ARM64 and x86 | its symbols, 833 functions | all found |
 | [ring](https://github.com/briansmith/ring), GNU assembly | disassembly of 70 files, 1,416 uses it names | 100% listed as fact |
 | ring, NASM | its 17 shipped objects, 126 functions | 100% of functions and of the 68 calls between them |

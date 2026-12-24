@@ -827,3 +827,60 @@ def test_binary_errors(tmp_path: Path) -> None:
         program.write_bytes(content)
         with pytest.raises(BinaryError, match=reason):
             disassemble(program, tmp_path / "out")
+
+
+# An app, built by javac and d8 from this:
+#   package app;
+#   interface Shape { int area(); }
+#   class Square implements Shape {
+#       int side;
+#       Square(int side) { this.side = side; }
+#       public int area() { return twice(side); }
+#       static int twice(int x) { System.out.println("twice called"); return x * 2; }
+#       static long twice(long x) { return x * 2; }
+#   }
+#   class Main {
+#       static native int fast_sum(int[] values);
+#       static int total(Shape shape) {
+#           switch (shape.area()) { case 1: return 5; case 2: return 9; case 3: return 12; default: return fast_sum(new int[] {1, 2, 3}); }
+#       }
+#       static int make() {
+#           try { return total(new Square(3)); } catch (IllegalStateException error) { return 0; }
+#       }
+#   }
+APP = (
+    "c-m!@O>7%Q6vyApe#Eg|yme?x3qtOeW8B!r#dcCvDuP2IBdSIUpAs4Gj^l0Y^~SpisSr_$gai^2a6ue^J3``A2?V`x<A"
+    "69JK%BU6;06+R_|MKdcFRh?eKYfB=KbI7?DOSezV_r5`tpZsU;J_JyI*eq`OWojPyO8g@T2!%u0MLWLN-xEM2B0=GG))"
+    "UMf4cy@gn#g<bcD7xEhBoz#hXIu)o57k478L1K1;Q2fPj51@D0mz$f5y@D=zG{0%IV=sc)`8fbzxxC)*IU2qe;0JcFNj"
+    "6ee30tihoDh*o5bS{ECX^l$%Dew?DO?v+H;hBBW(0Qom#$0<_>C4s(482D_^Odr;TI*!($k1BOr5Y?clg6;JSOzU+F&|"
+    "DXr$<P~DyKQv={)nK&**$=&D2`R?rfT)b)WWy%>Ii<*-P53bFlyK?__>+ZoSHR>c4Ky&W2~FrOwaAigG=wSjcwIG181n"
+    "P+H3N$zv{Kc0uW$p5NnO;+W{?jk41)&QbYdW9c-N8;wf^dZJb!hZl`Khov)0#*$Ga^<Kogyje1s+LLB_BPXAJNj^8O^x"
+    "wn>*mD*#O)7VGaz1KB5B&@50)>@DsQ-;~UgGA-4E>GIqW>x9P^7=jbbtFK?n_L?X4%<J{Vcm@Y>ph+SA#G}t`S=&zOLv"
+    "J+aSKNLHVwTqLt@F5Ux=nZEp@lB-f~@JA3<Lg5H_#EpZ@Lg7M0YNf0KR$wZ3L8eP=GLlN$*tPh8BM+`R;k;rEcJsBmz7"
+    "@L;oraa%fCB5YSF>DotI}eQAjuVOP*%t9F$ldA^e`TFaND-9li#T~L-XD=U61$R&@qR)Jk&-nG$&3SEl9h}TF@$+N@FW"
+    "#eQ}F~8`t%t)I(nx4hT9X~t_*#5)%E3}yX<=7Q4|b?Qe7R5eF?`z4yA}CoC6V8y@B+05jS>M`(hZ&Wp@;WRS^a5YJJ&_"
+    "2clZX8qpGdy)9a`=2Nv^tJCpo&2~dJJ1wtX>xkBsUcc4v)P1$-ft<vMhDGhm_1fi5)t3kEoBDDcADj0q_6|OL?rW3f{!"
+    ";ginRif5815li@ZYt0?jMWgKDKT4Q}&yr{{}s9AEvdF&(%+3u7;X4tD_dpYN<`Ldde#LZmXKg96e9{r@W%~S9O*udcOM"
+    "S4M)d*RZYy=s*e8$HUH4`"
+)
+
+
+def test_android_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = tmp_path / "classes.dex"
+    program.write_bytes(zlib.decompress(base64.b85decode(APP)))
+    assert disassemble(program, tmp_path / "out") == 2
+    (tmp_path / "out/library.s").write_text(".globl Java_app_Main_fast_1sum\nJava_app_Main_fast_1sum:\n  ret\n")
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    store = Store(tmp_path / "out")
+    store.sync()
+    with store.snapshot() as snapshot:
+        ask = Relations(snapshot).answer
+        assert "app.Main.total L" in ask("app.Shape.area", Direction.USERS)
+        assert "app.Shape.area L" in ask("app.Square.area", Direction.USERS).partition("overrides")[2]
+        numbers, longs = ask("app.Square.twice", Direction.USERS).split("\n\n")
+        assert "twice(I)I" in numbers and "app.Square.area L" in numbers
+        assert "twice(J)J" in longs and "app.Square.area L" not in longs
+        assert "app.Square.twice L" in ask("twice called", Direction.USERS)
+        assert "java.io.PrintStream.println L" in ask("app.Square.twice", Direction.USES)
+        assert "app.Main.total L" in ask("Java_app_Main_fast_1sum", Direction.USERS)
+    store.close()

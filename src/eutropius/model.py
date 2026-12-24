@@ -17,6 +17,8 @@ class Language(StrEnum):
     """The syntax of NASM and MASM."""
     CPP = "c++"
     """C too, and what decompilers write."""
+    SMALI = "smali"
+    """The bytecode of Android as text."""
 
 
 class SymbolKind(StrEnum):
