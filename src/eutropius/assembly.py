@@ -24,6 +24,9 @@ _WORD = re.compile(
     r"""(?P<skip>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|0[xX][\da-fA-F]+|\d\w*|[%@\\][A-Za-z_]\w*)"""
     r"|(?P<name>[A-Za-z_.$?][\w.$?]*)"
 )
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.){3,})"')
+_GOES_TO = re.compile(r"[A-Za-z_.$?][\w.$?]*(?:@\w+)?")
+"""The whole operand of `call name` and `jmp name@PLT`: control goes there."""
 _COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/', re.DOTALL)
 _GNU_LINE_COMMENT = re.compile(r'("(?:[^"\\]|\\.)*")|//.*|(?:(?<=\s)|^)[#@](?=\s|[#@]|$).*')
 _INTEL_LINE_COMMENT = re.compile(r"""("[^"]*"|'[^']*')|;.*""")
@@ -84,6 +87,9 @@ class AssemblyExtractor:
     macro: Label | None = None
     exported: set[str] = field(default_factory=set)
     mentions: list[tuple[str, str | None, Label | None, int]] = field(default_factory=list)
+    jumps: set[tuple[str, int, int]] = field(default_factory=set)
+    """Name, scope and line of the statements that go to a name instead of using its address."""
+    texts: list[tuple[str, Label | None, int]] = field(default_factory=list)
     parameters: frozenset[str] = frozenset()
     defined: dict[str, list[tuple[list[str], str]]] = field(default_factory=dict)
     """`#define` macros of this file with parameters and body, one for every `#if` branch."""
@@ -304,6 +310,9 @@ class AssemblyExtractor:
         first, *rest = text.split(None, 1)
         operands = rest[0] if rest else ""
         is_data = first.lower() in DATA
+        if is_data:
+            for written in _QUOTED.findall(operands):
+                self.texts.append((written, self.scope(), statement.line))
         for label in self.open:
             if label.is_empty and is_data:
                 label.kind = SymbolKind.VARIABLE
@@ -317,6 +326,8 @@ class AssemblyExtractor:
                 if not is_data:
                     self.mentions.append((called[0], MACRO, scope, statement.line))
             self.mention(operands, scope, statement.line)
+            if not is_data and first.lower() != "push" and re.fullmatch(_GOES_TO, operands.strip()):
+                self.jumps.add((operands.strip().partition("@")[0], id(scope), statement.line))
 
     def mention(self, text: str, scope: Label | None, line: int) -> None:
         for word in _WORD.finditer(text):
@@ -359,9 +370,14 @@ class AssemblyExtractor:
             (name, receiver, id(scope) if scope else None, line)
             for name, receiver, scope, line in self.mentions
         ):
-            kind = RefKind.CALL if receiver else RefKind.VALUE
+            is_call = receiver or (name, scope or id(None), line) in self.jumps
+            kind = RefKind.CALL if is_call else RefKind.VALUE
             within = places.get(scope) if scope else None
             self.facts.refs.append(RefFact(kind, name, receiver, within, line))
+
+        for written, scope, line in self.texts:
+            within = places.get(id(scope)) if scope else None
+            self.facts.refs.append(RefFact(RefKind.TEXT, " ".join(written.split()), None, within, line))
 
     def byte(self, position: int) -> int:
         if self.source.isascii():

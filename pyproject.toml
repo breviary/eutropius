@@ -5,6 +5,7 @@ description = "Local code graph that tells AI coding agents who uses what"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "capstone>=5.0.3",
     "mcp>=2.4",
     "tree-sitter>=0.25",
     "tree-sitter-cpp>=0.23.4",

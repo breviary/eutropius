@@ -554,12 +554,14 @@ class Snapshot:
     def lookup(self, written: str) -> list[Symbol]:
         """Symbols that `path::Class.name`, `Class.name` or `name` can mean."""
         path, _, qualname = written.rpartition("::")
-        return [
+        found = [
             symbol
             for symbol in self.symbols_named(qualname.rpartition(".")[2])
-            if (symbol.qualname == qualname or symbol.qualname.endswith(f".{qualname}"))
-            and (not path or symbol.file.path == path)
-        ]
+            if symbol.qualname == qualname or symbol.qualname.endswith(f".{qualname}")
+        ] or self._symbols(  # a label can have dots in its own name: `shapes.Square.area`
+            "s.name = ? OR substr(s.name, -length(?) - 1) = '.' || ?", qualname, qualname, qualname
+        )
+        return [symbol for symbol in found if not path or symbol.file.path == path]
 
     def symbols_named(self, name: str) -> list[Symbol]:
         return self._symbols("s.name = ?", name)

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import re
 import subprocess
 import sys
+import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -10,6 +13,7 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from eutropius.binary import BinaryError, disassemble
 from eutropius.check import Affected, Change, Runner, changes
 from eutropius.explore import Explorer
 from eutropius.prepare import words
@@ -724,7 +728,9 @@ def test_assembly_labels_macros_and_rust(tmp_path: Path, monkeypatch: pytest.Mon
         def ask(target: str, direction: Direction = Direction.USERS) -> str:
             return relations.answer(target, direction)
 
-        assert "{lib.rs: sum L3 | sum_x64.s: .Ltable L19}" in ask("src/sum_x64.s::fast_sum")
+        called = ask("src/sum_x64.s::fast_sum")
+        assert "called by:\n  src/lib.rs: sum L3" in called
+        assert "taken, no call, by:\n  src/sum_x64.s: .Ltable L19" in called
         assert "src/sum_x64.s: fast_sum L11" in ask("helper")
         assert "sum_arm" not in ask("helper")  # its `helper` is in no file
         assert "src/sum_x64.s: fast_sum L8" in ask("save")
@@ -734,3 +740,90 @@ def test_assembly_labels_macros_and_rust(tmp_path: Path, monkeypatch: pytest.Mon
         assert "win/sum.asm: other L14" in ask("limit")
         assert "maybe" not in ask("limit") + ask("other") + ask("helper")
     store.close()
+
+
+# Stripped libraries for Linux, built by clang from this:
+#   static int twice(int x) { return x * 2 + puts("twice called"); }
+#   struct Shape { virtual int area(); int side; };     int Shape::area() { return twice(side); }
+#   struct Square : Shape { int area() override; };     int Square::area() { return side * side; }
+#   int total(Shape* s) { return s->area() + twice(3); }  void make(Square* s) { *s = Square(); }
+LIBRARIES = {
+    "x86_64": (
+    "c-qxhZ)jUp6u&RYn%5?_ul`L|v0+lMnS^xgPnoN9vaTHtU6)bnHc8)-"
+    "7ZXjJn7r0>R9l%yM;!$E!7=(_{sHT!iXsYAEQVqIQpOMw{1QJ19fAyWS}6FuH#xWO+`H7~!@hXo=9l-o=bU@)x#yjG-"
+    "*n&cqYgzOygA9!#C{^A7jWH!xo+a7zb&MhG|*=kl9O>(5m5zR0llr-"
+    "*+vnGX6x;seFXRszlbwLM6AbrErVXUQ^d=Ph+NMBdb3Tij-ZG)h=_cBCw?{KY<<H($asW^$YU``^%}^%YkqqvLSxIkpE"
+    "Pd9Z3pnzXm2GR(hckL0sl*dZy;s25FT;|<W))jW2MR$f};FmFz+nP3+BiH;ETXN417D-"
+    "8IkM{C{=%MgMn7yF95GVoOc2L4A}p~Z?B)VkHG)+PSMYsVCQkL(*b-"
+    "B*je<8`<(**Q_223*ynl1{cnPG1*CPo2>b~tZZ610hC7)}hto^Sy$2~V6Cgg7zHjgOs6_8!rWCHove0;GZ=v1XyD_!$X"
+    "4B2fJ;wZ@>xZtjc75>kpSN6}sefd(h1l2EyW5u>#^;lrZ_l57ef8Txf7`16i}$CmOr8JUTs^qt`ZDzFlSkXU@BU4qr=Q"
+    "!OPwH7Czc0dIubwmXz6p{YH}hz4f8^D1I>JZIjH#!|sQ!w<WV*u9Xsl4s&!r~1x(?9)X+58hnv+>0ni@-"
+    "Fx|oI}wuk=Dr?!whH6;4f$GBrPxS{Q)u1G~{YKjXJr@-"
+    "V;9e#_`h$idvupX&n^?Oo}V5QyewDa46>d89dohWa49?N`T3!VgPpAX5PSjTzuA>NJn0OA{w{U;FLgye@2kB&MrfOs$B"
+    "*U)<JLwq<`o1Z~^Gvc#|$8}l@;yR7aUc^6u?d-"
+    "PeDL%jDRK6?cw$G%xlEZv06*B@cJ)Jh<7600tPaOe&R9c)z*j`aIS&S$aDRxu*kmU%)Wwr+tf1r4p;u`q>AV06ppCn2_"
+    "Q`)?4wWw5M^(gIEHT&#hH8f27f(Ckro3#s$lg%o`_BcD=H9Jq3JoD=v4bGd2{Haa(DR$0lc8zBo^Lt9OW6b7ZYj{}`<I"
+    "daMwECMTkqEW4zg2mTT-"
+    "+GA)U*1#Wvva;$4jo^Go_aHUNYCOwk$1|ijjdix20VyeZyXgwN=Zql%LL&62<TOD_)dJ#gbs(+INLU%j#I5zs!!+!Jd<"
+    "B=vJ9(lmAKMdlGIC&sBaOYb4@1`3T^O+rFpaaVLMTcZ+$%=ixPE1?+nyeV$WcC_=neY=Hcof2<6{MQ82x@cW_MeuVo03"
+    "7JO0B%zlwW+<Dce{x1zul|cqj^)i92^q;~BBzfU(PW%H#dT9>LZMs+gsEIrcyg5585<8J^?cG+tBmQRsTc|6lhmN8pQD"
+    "NyX6GL4S3kteA;pnnS+Vy)LHo($`#kM`SyqPY^Eh&xCE`6wmFC|GwjI(waokYuzVG7JgYHx~?>O?jljrxLTHu0vCC)>R"
+    "J|dn2vi<~&?SW^0ujV*T{@edu(iyzf_XUx@FL--F(!Z*T_?0BD*6;_P#hc$@@S;W}dHEaUAxVE3^p`<Du#J8g-"
+    "5rGQInZC+#{U@1?UdeE{+)M2sw1l8hg+JT*O_5YZU5!@(?}P$0_eZ7&Hn!jXrRx;"
+    ),
+    "aarch64": (
+    "c-qxhZ)jUp6hAM?+SexQ(yd~<>hhclT1QAn-O5}sN;^9g-"
+    "PTg3RMNNf%>>gXHm|i^J6BPpA3G|nh>ki3woq6>WgSBug+T==GPNHRrG5~m_@Pjzlv?Ax$+^wBca4d#FJ8F$z5MR^oqO"
+    "(m=l*$Tnw~l2&@>Rm36~-"
+    "J4<LwG@1a~h6tmxLPzFWpzl+$ZIHJj@Bd?(@SBaI#2;Qu23vI8G@nevY>UgY1Y39FCBjdOxqtH1}H;=mc8X3O=8O8XH{"
+    "A_pf@f}A(#YT`(%*9crD}p;$s<K0o3LoZnDA|}d5%*PA%fSu(IKE2ce@gR3uv9Ef58OigX2pI=%kZ-"
+    "`vi&aXcLMtrX|*5uY2@pW_o1H&#ecJwiDwz(DM$Vd<TV`7Zseat|2M1T`Th{&uUF!{fqw2sKMx|`fPR*gd5a?do8o^A{"
+    "ToXBr8uq*g?|zGQ6(N1<|4<P+^56ofu-O9MhqKJsk8O=ekHRAKEXwSv~4lY?>1KLy0xMC*Gq4VH&|l_uOGZxUi-oKzyI"
+    "R;NMA{K-wl6yz20}pVSO_2@LOZ;rx)gqR#h)lUA}PUouN}-"
+    "*b4_Pxn})O?>SWMIrk@oUU+t2GGZpI<fAPd>dYR?Z0dtVubm`~`&wS<Wi6uBj@xDoy3Cg?Zc`fwg~I*)=80%uZS8*c95"
+    "a*2kUfyFLecJ%@mj7>%=WV9WHg6mYnvQX6Xy<Z!nNh=I&IamsZt)8+yy1u3W!_oMs`_PgoRigE<BP#4AUimdC89q2iZ^"
+    "R3GXC%JDP)^&A|r=PtS)*!qffnIN^&4-$D2i;y*(8Qer<&csJok2v3ecc!=;@37^QpUn6`O;b#a>_vs^q-"
+    "%j{p!tbDd9>Md<1=9Jgrt)n$mp_vVN)G$gXxK8sW-MlPrsJ!2KGukPPzBqZ+Zo=&Fv0h3hT{xd8BX&#X7~-"
+    "y6^1t%zRmD2`4|T6)G^S8c4^ffUz+3l<%~DG|31L#9#$`UGYE}kMziN$W6X8F=smsF<1?De;OifM;M!K6Pu}eN<k|?U6"
+    "J9)bByGE-"
+    "9c6Wz^vk)6sC5x;mfL!jJB}W_!ro2A`rv0%D{fd_cf#2fC)D^1=eN+8^4`aW4z3;U6?brTeQ<8_nlrShGYy>9tNAn4=@"
+    "4Aiwcsjfk1ui`9WZ?C*Hr2p%L+;F)8Pt7QI`ilpJHLnlrJ`|dN26T8V=tg?_bn(+jp#OF4G48lOooBph!NK#eGg(BgHv"
+    ";H{yJ8_MS)EokEZ6szT{U>_PMB->vAkh<Gpo#9p(8_P72{#nbzm^S_OA8SfY1x2=8~{4d3Ae<H>ndaRh4dFmYKPTD=-"
+    "w<4jFJ!Y2`igdDnou+MaBY#gEjhS7>c%X~<>F)JM%w!}hOShR_(J=Uv5$4b~PcUJe`?&+}>nWTwhcb@>m$dAA(8&7~^Z"
+    "OjDf22}zp%?QgaD?1*X+DUu6MZ|B_atylyZydQO9Q!+(YzBV@=oo)lI#&KyqD5E6j(|6-"
+    "MWds58L+Qe{nAt*bDz2|8C?&{JFkQK>0oq<#|Ovq09KCVy|x!k4Dzf#&;Yp)Hn0=e^*v-"
+    "&~>ql`ha4uegg$iFP7iN_aH9R$vp9gF?ONf_%1A!zXzR)-b?loZIgXw95)gpPyaEZrDYcNujP6F{{Rr;_Sy"
+    ),
+}
+
+
+@pytest.mark.parametrize("processor", LIBRARIES)
+def test_binary_without_symbols(processor: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = tmp_path / "library.so"
+    program.write_bytes(zlib.decompress(base64.b85decode(LIBRARIES[processor])))
+    assert disassemble(program, tmp_path / "out") == 3
+    monkeypatch.setenv("EUTROPIUS_HOME", str(tmp_path / "cache"))
+    store = Store(tmp_path / "out")
+    store.sync()
+    with store.snapshot() as snapshot:
+        ask = Relations(snapshot).answer
+        hidden = re.search(r"FUN_[0-9a-f]+", ask("total", Direction.USES))
+        assert hidden, "the function without a name is found"
+        assert "calls through pointers, target unknown: L" in ask("total", Direction.USES)
+        users = ask(hidden[0], Direction.USERS)
+        assert "shapes.Shape.area L" in users and "total L" in users
+        assert "shapes.Square.area" not in users
+        assert "puts L" in ask(hidden[0], Direction.USES)
+        assert "twice called" in ask(hidden[0], Direction.USES)
+        assert hidden[0] in ask("twice called", Direction.USERS)
+        assert "shapes.Square.vtable L" in ask("shapes.Square.area", Direction.USERS)
+        assert "shapes.Square.area L" in ask("Square.vtable", Direction.USES)
+    store.close()
+
+
+def test_binary_errors(tmp_path: Path) -> None:
+    program = tmp_path / "program"
+    for content, reason in ((b"text", "not a PE file"), (b"\x7fELF\x02\x01" + bytes(8), "damaged")):
+        program.write_bytes(content)
+        with pytest.raises(BinaryError, match=reason):
+            disassemble(program, tmp_path / "out")

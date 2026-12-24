@@ -29,6 +29,8 @@ class AssemblyNames:
 
     def resolve(self, ref: Ref) -> Answer:
         """The file itself, then what it includes, then what other files export."""
+        if ref.kind is RefKind.TEXT:
+            return Answer((), True)
         for name in _spellings(ref.name):
             named = [
                 s for s in self.snapshot.symbols_named(name)

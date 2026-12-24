@@ -1,4 +1,4 @@
-"""Turn a compiled program into C++ that can be indexed, with Ghidra."""
+"""Turn a compiled program into text that can be indexed: assembly, or C++ with Ghidra."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 
 SCRIPT = Path(__file__).parent / "ghidra" / "ExportProgram.java"
 LOG_LINES = 15
+FUNCTIONS_PER_FILE = 400
 
 
 class BinaryError(Exception):
@@ -28,12 +30,42 @@ def find_ghidra(given: Path | None) -> Path:
     raise BinaryError("Ghidra not found: pass --ghidra FOLDER or set GHIDRA_INSTALL_DIR")
 
 
-def decompile(program: Path, folder: Path, ghidra: Path | None = None) -> int:
-    """Write the program to `folder` and return the number of files."""
+def _check(program: Path, folder: Path) -> None:
     if not program.is_file():
         raise BinaryError(f"no such file: {program}")
     if folder.exists() and any(folder.iterdir()):
         raise BinaryError(f"folder is not empty: {folder}")
+
+
+def disassemble(program: Path, folder: Path) -> int:
+    """Write the program to `folder` as assembly and return the number of files."""
+    from .image import ImageError, read_image
+    from .machine import Program
+
+    _check(program, folder)
+    try:
+        read = Program(read_image(program.read_bytes()))
+    except ImageError as error:
+        raise BinaryError(f"{program}: {error}") from error
+    folder.mkdir(parents=True, exist_ok=True)
+    functions = read.written
+    for first in range(0, len(functions), FUNCTIONS_PER_FILE):
+        lines: list[str] = []
+        for function in functions[first : first + FUNCTIONS_PER_FILE]:
+            lines += ["", f"# {function.start:x}", *read.write(function)]
+        _write(folder / f"functions_{first // FUNCTIONS_PER_FILE:04}.s", lines)
+    _write(folder / "data.s", read.write_data())
+    _write(folder / "imports.s", read.write_imports())
+    return len(list(folder.glob("*.s")))
+
+
+def _write(path: Path, lines: Iterable[str]) -> None:
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="replace", newline="\n")
+
+
+def decompile(program: Path, folder: Path, ghidra: Path | None = None) -> int:
+    """Write the program to `folder` as C++ and return the number of files."""
+    _check(program, folder)
     headless = find_ghidra(ghidra)
     with tempfile.TemporaryDirectory() as project:
         run = subprocess.run(

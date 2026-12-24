@@ -43,6 +43,8 @@ class Link:
     line: int
     confidence: Confidence
     alternatives: int = 1
+    is_call: bool = True
+    """False only for assembly that uses an address without going there."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +82,10 @@ def _is_class_name(language: Language, name: str) -> bool:
 Entity = Symbol | File
 
 
+def _is_call(ref: Ref) -> bool:
+    return ref.file.language not in ASSEMBLY or ref.kind is RefKind.CALL
+
+
 class Resolver:
     def __init__(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
@@ -114,7 +120,10 @@ class Resolver:
                     continue
                 user = self.symbol(ref.symbol_id) if ref.symbol_id is not None else None
                 links.append(
-                    Link(user, ref.file, ref.line, resolution.confidence, len(resolution.targets))
+                    Link(
+                        user, ref.file, ref.line, resolution.confidence, len(resolution.targets),
+                        _is_call(ref),
+                    )
                 )
         return links
 
@@ -140,14 +149,14 @@ class Resolver:
             s.id: Link(s, s.file, s.start_line, Confidence.RESOLVED, len(definitions))
             for s in definitions
         }
-        for ref in self.snapshot.refs_within(symbol):
+        for ref in sorted(self.snapshot.refs_within(symbol), key=_is_call, reverse=True):
             resolution = self.resolve(ref)
             for target in resolution.targets:
                 is_own_label = target.parent_id == symbol.id and target.file.language in ASSEMBLY
                 if target.id != symbol.id and target.id not in links and not is_own_label:
                     links[target.id] = Link(
                         target, target.file, target.start_line,
-                        resolution.confidence, len(resolution.targets),
+                        resolution.confidence, len(resolution.targets), _is_call(ref),
                     )
         return list(links.values())
 

@@ -7,6 +7,8 @@ from collections import defaultdict
 from collections.abc import Iterable
 from enum import StrEnum
 
+from .assembly import MACRO, SIZES
+from .assembly_names import ASSEMBLY
 from .cpp_types import is_constructor
 from .explore import fold
 from .model import INDIRECT, Confidence, File, Language, RefKind, Symbol, SymbolKind
@@ -20,6 +22,8 @@ GUESS_CHARS = 2000
 LINE_CHARS = 100
 LINES_SHOWN = 12
 TEXT_CHARS = 400
+POINTER_CALLS = frozenset({"call", "callq", "blr", "blx"})
+SIZE_WORDS = SIZES | {"ptr"}
 _MADE_UP = re.compile(r"_[0-9a-fA-F]{6,}$")
 """Names such as `FUN_140001000` and `sub_401000`. There, the strings tell the most."""
 
@@ -47,11 +51,18 @@ class Relations:
                 found = [s for s in found if not is_constructor(s)]
             found = list({d.id: d for s in found for d in self.resolver.cpp.definitions(s)}.values())
         if not found and (texts := self.snapshot.texts(target.strip().strip("\"'"))):
-            users = (
-                Link(self.resolver.symbol(r.symbol_id), r.file, r.line, Confidence.RESOLVED)
-                for r in texts if r.symbol_id is not None
-            )
-            return "\n".join(_section(f"strings that contain `{target}` are used by", list(users)))
+            users: list[Link] = []
+            for ref in texts:
+                if ref.symbol_id is None:
+                    continue
+                symbol = self.resolver.symbol(ref.symbol_id)
+                if symbol.file.language in ASSEMBLY and symbol.kind is SymbolKind.VARIABLE:
+                    users += self.resolver.callers(symbol)  # a string in the data, with a label
+                else:
+                    users.append(Link(symbol, ref.file, ref.line, Confidence.RESOLVED))
+            if users:
+                return "\n".join(_section(f"strings that contain `{target}` are used by", users))
+            return f"strings that contain `{target}` exist, but nothing in the code uses them"
         if not found:
             return f"no symbol `{target}` in the Python, JavaScript, TypeScript, Rust, C, C++ and assembly files"
         if len(found) > 1 and len({symbol.address for symbol in found}) == 1:
@@ -88,13 +99,26 @@ class Relations:
                 shown = [link for link in links if tests or not self._is_test(link.file, link.symbol)]
                 if step > 1 and not shown:
                     ends.append(symbol.qualname)
-                lines += self._describe(f"step {step}: {symbol.qualname} {label}", shown)
+                calls = [link for link in shown if link.is_call]
+                if symbol.file.language in ASSEMBLY and symbol.kind is SymbolKind.FUNCTION:
+                    is_user = direction is Direction.USERS
+                    lines += self._describe(
+                        f"step {step}: {symbol.qualname} {'called by' if is_user else 'calls'}", calls
+                    )
+                    lines += self._describe(
+                        f"step {step}: address of {symbol.qualname} taken, no call, by" if is_user
+                        else f"step {step}: {symbol.qualname} uses the address of",
+                        [link for link in shown if not link.is_call],
+                    )
+                    shown = calls
+                else:
+                    lines += self._describe(f"step {step}: {symbol.qualname} {label}", shown)
                 if step == 1 and direction is Direction.USERS:
                     lines += self._others(symbol, links, tests)
                 elif direction is Direction.USES:
                     lines += self._unnamed(symbol)
-                if step == 1 and len(shown) < len(links):
-                    hidden = {k.file.id for k in links if self._is_test(k.file, k.symbol)}
+                hidden = {k.file.id for k in links if not tests and self._is_test(k.file, k.symbol)}
+                if step == 1 and hidden:
                     lines.append(f"  and in the tests of {len(hidden)} files")
                 for link in shown:
                     if (
@@ -138,20 +162,33 @@ class Relations:
         return lines
 
     def _unnamed(self, symbol: Symbol) -> list[str]:
-        """What a C or C++ function does that has no name: calls of pointers, and its strings."""
+        """What a function does that has no name: calls of pointers, and its strings."""
+        if symbol.file.language in ASSEMBLY and symbol.kind is SymbolKind.FUNCTION:
+            return self._unnamed_in_assembly(symbol)
         if symbol.file.language is not Language.CPP or symbol.kind.is_container:
             return []
         refs = self.snapshot.refs_within(symbol)
-        lines: list[str] = []
-        if calls := sorted({r.line for r in refs if r.name == INDIRECT}):
-            shown = ",".join(map(str, calls[:LINES_SHOWN]))
-            more = f" and {len(calls) - LINES_SHOWN} more" if len(calls) > LINES_SHOWN else ""
-            lines.append(f"  calls through pointers, target unknown: L{shown}{more}")
-        if _MADE_UP.search(symbol.name):
-            texts = dict.fromkeys(r.name for r in refs if r.kind is RefKind.TEXT)
-            if written := ", ".join(f'"{t}"' for t in texts):
-                lines.append(f"  strings: {written[:TEXT_CHARS]}")
-        return lines
+        texts = [r.name for r in refs if r.kind is RefKind.TEXT] if _MADE_UP.search(symbol.name) else []
+        return _nameless({r.line for r in refs if r.name == INDIRECT}, texts)
+
+    def _unnamed_in_assembly(self, symbol: Symbol) -> list[str]:
+        calls: set[int] = set()
+        named: set[int] = set()
+        texts: list[str] = []
+        for ref in self.snapshot.refs_within(symbol):
+            if ref.receiver == MACRO:
+                if ref.name in POINTER_CALLS:
+                    calls.add(ref.line)
+            elif targets := self.resolver.resolve(ref).targets:
+                named.add(ref.line)
+                texts += [
+                    inner.name
+                    for target in targets if target.kind is SymbolKind.VARIABLE
+                    for inner in self.snapshot.refs_within(target) if inner.kind is RefKind.TEXT
+                ]
+            elif ref.name not in SIZE_WORDS:
+                named.add(ref.line)
+        return _nameless(calls - named, texts)
 
     def _others(self, symbol: Symbol, links: list[Link], tests: bool) -> list[str]:
         """Say what was looked at and dismissed, so that nobody has to search for it again."""
@@ -249,6 +286,17 @@ class Relations:
                 if child.kind is SymbolKind.CLASS:
                     self._subclasses(child, seen)
         return seen
+
+
+def _nameless(calls: set[int], texts: list[str]) -> list[str]:
+    lines: list[str] = []
+    if calls:
+        shown = ",".join(map(str, sorted(calls)[:LINES_SHOWN]))
+        more = f" and {len(calls) - LINES_SHOWN} more" if len(calls) > LINES_SHOWN else ""
+        lines.append(f"  calls through pointers, target unknown: L{shown}{more}")
+    if written := ", ".join(f'"{t}"' for t in dict.fromkeys(texts)):
+        lines.append(f"  strings: {written[:TEXT_CHARS]}")
+    return lines
 
 
 def _section(title: str, links: list[Link]) -> list[str]:
