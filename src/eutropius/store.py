@@ -78,6 +78,9 @@ SYMBOL_COLUMNS = """
     s.start_byte, s.end_byte, s.signature, f.id, f.path, f.language
 """
 
+LOCK_PATIENCE_SECONDS = 60
+"""Long enough for another session to write a first index of a large project."""
+
 MINIMUM_SQLITE = (3, 43, 0)
 """First release with `contentless_delete`."""
 
@@ -145,8 +148,8 @@ class Store:
                 "A Python installed by uv includes a recent one."
             )
         db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        db.execute("PRAGMA busy_timeout = 60000")
-        db.execute("PRAGMA journal_mode = WAL")
+        db.execute(f"PRAGMA busy_timeout = {LOCK_PATIENCE_SECONDS * 1000}")
+        self._use_wal(db)
         db.execute("PRAGMA synchronous = NORMAL")
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("BEGIN IMMEDIATE")
@@ -166,6 +169,21 @@ class Store:
             db.execute("ROLLBACK")
             raise
         return db
+
+    @staticmethod
+    def _use_wal(db: sqlite3.Connection) -> None:
+        """SQLite does not apply the busy timeout to this switch, so sessions that create the
+        index together have to wait for each other here."""
+        deadline = time.monotonic() + LOCK_PATIENCE_SECONDS
+        while True:
+            try:
+                db.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as error:
+                busy = error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+                if not busy or time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
 
     # -- writing -----------------------------------------------------------
 
