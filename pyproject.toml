@@ -3,6 +3,8 @@ name = "eutropius"
 version = "0.0.1"
 description = "Local code graph MCP server for Claude Code and other AI coding agents: callers, call graph and change impact"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = [
     "mcp", "mcp-server", "claude-code", "code-graph", "call-graph", "code-intelligence",
     "static-analysis", "token-optimization", "reverse-engineering", "tree-sitter",
